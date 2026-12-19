@@ -17,7 +17,8 @@ async function inspect(request, demo) {
     if (!/^\/(mail|owa)(\/|$)/i.test(location.pathname)) return state('outside_mail');
   }
   const visible = el => el && el.getClientRects().length > 0 &&
-    !el.closest('[hidden],[aria-hidden=true],[inert]') && getComputedStyle(el).visibility === 'visible';
+    !el.closest('[hidden],[aria-hidden=true i],[inert]') &&
+    el.checkVisibility({opacityProperty:true, visibilityProperty:true, contentVisibilityAuto:true});
   const shell = el => visible(el) && !el.closest(
     '[role=document],[contenteditable=true],[role=dialog],form,[data-testid=message-body]');
   const find = selector => [...document.querySelectorAll(selector)].find(shell);
@@ -39,20 +40,46 @@ async function inspect(request, demo) {
   if (!ready) return fail('mail_not_ready');
 
   const handles = globalThis.outlookHandles ??= new Map();
-  const trim = (text, cap) => {
-    if (!text) return null;
-    return Array.from(text.slice(0, cap * 2).trim()).slice(0, cap).join('') || null;
+  // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
+  // form values or common quoted reply blocks. Bound work even for deep mail.
+  const plain = (root, cap) => {
+    if (!visible(root)) return null;
+    const exclude = 'script,style,template,noscript,svg,iframe,object,form,input,button,textarea,select,' +
+      '[contenteditable=true],blockquote,#divRplyFwdMsg,.gmail_quote,[data-testid=preview]';
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
+    let node = root;
+    let text = '';
+    let count = 0;
+    while (node && text.length <= cap * 2) {
+      if (++count > 16000) return null;
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        const style = getComputedStyle(node);
+        if (node.matches(exclude) || !visible(node) || parseFloat(style.fontSize) === 0 ||
+            style.color === 'rgba(0, 0, 0, 0)' || style.webkitTextFillColor === 'rgba(0, 0, 0, 0)') {
+          while (node && !walker.nextSibling()) node = walker.parentNode();
+          node = node && walker.currentNode;
+          continue;
+        }
+        if (node.tagName === 'BR' || ['block','list-item','table-row'].includes(style.display))
+          text += '\n';
+      } else {
+        text += node.data.slice(0, cap * 2 + 2);
+      }
+      node = walker.nextNode();
+    }
+    return Array.from(text.trim()).slice(0, cap).join('') || null;
   };
   const key = row => row.dataset.convid || row.dataset.itemid;
   const header = row => {
-    const sender = row.querySelector('[data-testid=sender], span[title]:not(.qq2gS):not(.TtcXM)');
+    const sender = row.querySelector('[data-testid=sender]') ||
+      row.querySelector(':scope > span[title]:first-child:not(.qq2gS):not(.TtcXM)');
     const subject = row.querySelector('[data-testid=subject], .TtcXM');
     const date = row.querySelector('[data-testid=date], .qq2gS[title]');
     // Never use the complete row or aria-label: they can include a preview.
     return {
-      sender: visible(sender) ? trim(sender.title || sender.innerText, 200) : null,
-      subject: visible(subject) ? trim(subject.innerText, 250) : null,
-      date: visible(date) ? trim(date.title || date.innerText, 100) : null
+      sender: plain(sender, 712),
+      subject: plain(subject, 762),
+      date: plain(date, 612)
     };
   };
   const snapshot = items => {
@@ -135,31 +162,38 @@ async function inspect(request, demo) {
     };
     return snapshot(found);
   }
-  if (action !== 'read') return fail('unsupported');
+  if (action !== 'read' && action !== 'describe') return fail('unsupported');
   const item = handles.get(id);
   const current = () => item && performance.now() - item.created < 120000 &&
     item.path === location.href && rows().includes(item.row) &&
     key(item.row) === item.key && JSON.stringify(header(item.row)) === JSON.stringify(item.fields);
   if (!current()) return fail('stale_id');
+  if (action === 'describe') return { id, ...item.fields };
   handles.clear();
   globalThis.outlookSearch = undefined;
   const selected = () => item.row.getAttribute('aria-selected') === 'true';
-  const bodies = () => [...document.querySelectorAll('[role=document], [data-testid=message-body]')]
-    .filter(el => visible(el) && !el.closest('[contenteditable=true],[role=dialog],[role=listbox],form,[role=document] [role=document]'));
+  const pane = '[role=document], [data-testid=message-body]';
+  const bodies = () => [...document.querySelectorAll(pane)]
+    .filter(el => visible(el) && !el.parentElement?.closest(pane) &&
+      !el.closest('[contenteditable=true],[role=dialog],[role=listbox],form'));
   const opening = !selected();
   const oldBodies = bodies();
   if (opening) item.row.click();
   const body = await wait(() => {
     if (!selected() || !item.row.isConnected || !shell(item.row) || key(item.row) !== item.key ||
+        JSON.stringify(header(item.row)) !== JSON.stringify(item.fields) ||
         rows().some(other => other !== item.row && other.getAttribute('aria-selected') === 'true')) return null;
     const candidates = bodies();
-    const last = candidates.at(-1);
+    if (candidates.length !== 1) return null;
+    const last = candidates[0];
+    const owner = item.row.dataset.convid ? 'data-convid' : 'data-itemid';
+    const binding = last.closest('[' + owner + ']');
+    if (binding && binding.getAttribute(owner) !== item.key) return null;
     if (!last || (opening && oldBodies.includes(last)) || last.closest('[aria-busy=true]')) return null;
-    return last.innerText.trim() ? last : null;
+    return plain(last, max_chars + 513);
   });
   if (!body) return fail('reading_pane_unconfirmed');
-  const text = body.innerText.trim();
-  const points = Array.from(text.slice(0, max_chars * 2 + 2));
-  return { text: points.slice(0, max_chars).join(''), truncated: points.length > max_chars,
+  const points = Array.from(body);
+  return { text: points.slice(0, max_chars + 512).join(''), truncated: points.length > max_chars + 512,
            opened: opening, scope: 'last_visible_message' };
 }

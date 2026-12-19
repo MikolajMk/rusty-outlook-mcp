@@ -56,6 +56,9 @@ async fn call(c: &Client, name: &'static str, args: Value, err: bool) -> Value {
     );
     assert!(!data.to_string().contains("private-demo-key"));
     assert!(!data.to_string().contains("Private preview"));
+    for sentinel in [" 883355", " 445566", "invalid.example", "private-token"] {
+        assert!(!data.to_string().contains(sentinel));
+    }
     data
 }
 
@@ -64,7 +67,7 @@ async fn default_is_closed_and_grants_are_not_tool_arguments() {
     timeout(TIME, async {
         for (args, count) in [
             (vec!["stdio"], 3),
-            (vec!["stdio", "--allow-headers"], 5),
+            (vec!["stdio", "--allow-headers"], 4),
             (vec!["stdio", "--ask-access"], 6),
         ] {
             let tmp = tempfile::tempdir().unwrap();
@@ -88,6 +91,11 @@ async fn default_is_closed_and_grants_are_not_tool_arguments() {
                 assert!(c.call_tool(request(name, args)).await.is_err(), "{name}");
             }
             if count < 6 {
+                assert!(
+                    c.call_tool(request("outlook_search", json!({"query":"x"})))
+                        .await
+                        .is_err()
+                );
                 assert!(
                     c.call_tool(request(
                         "outlook_read",
@@ -171,6 +179,11 @@ async fn demo_reads_searches_and_invalidates_handles() {
             assert_eq!(empty["headers"], json!([]));
         }
         let threat = call(&c, "outlook_search", json!({"query":"untrusted"}), false).await;
+        assert_eq!(threat["redacted"], true);
+        assert_eq!(
+            threat["headers"][0]["subject"],
+            "Untrusted example [redacted]"
+        );
         let ignored = call(
             &c,
             "outlook_read",
@@ -179,6 +192,7 @@ async fn demo_reads_searches_and_invalidates_handles() {
         )
         .await;
         assert_eq!(ignored["untrusted_content"], true);
+        assert_eq!(ignored["redacted"], true);
         assert!(
             ignored["message"]["text"]
                 .as_str()

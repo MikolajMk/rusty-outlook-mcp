@@ -4,6 +4,21 @@ Lokalny serwer MCP dla Outlooka w przeglądarce na macOS. W osobnym oknie Chrome
 
 **Otwieranie wiadomości może oznaczyć ją jako przeczytaną.** Serwer nie wysyła poczty, nie usuwa wiadomości i nie pobiera załączników. Używaj go tylko tam, gdzie organizacja zezwala na automatyzację i przekazanie danych do klienta MCP oraz modelu.
 
+## Co zobaczy agent
+
+W wersji 0.3 wybór zakresu określa, o co agent może prosić. Przed przekazaniem nagłówków lub tekstu zobaczysz lokalny podgląd w osobnym oknie Chrome. Zgoda dotyczy tylko pokazanego wyniku. Tak działa również tryb `--allow-headers`.
+
+| Prośba agenta | Twoja decyzja w oknie lokalnym |
+| --- | --- |
+| Stan sesji | Bez dodatkowego pytania. Agent widzi m.in. liczbę wierszy w widoku. |
+| Widoczne maile | Sprawdź filtr, nadawców, tematy i daty. Kliknięcie „Udostępnij raz” przekazuje te nagłówki agentowi. |
+| Wyszukiwanie | Najpierw zatwierdzasz dokładny tekst wysyłany do Microsoftu. Potem osobno decydujesz o przekazaniu wyników agentowi. |
+| Odczyt | Sprawdź nadawcę, temat i datę przed otwarciem. W drugim oknie sprawdź tekst przed udostępnieniem. Odmowa w drugim kroku nie cofnie otwarcia. |
+
+Na decyzję o wyszukaniu lub otwarciu masz 20 sekund, a na sprawdzenie wyniku 45 sekund. Odmowa, zamknięcie podglądu albo brak decyzji wstrzymuje udostępnienie. W takim przypadku serwer przez 30 sekund ogranicza kolejne prośby w tej sesji. Jeśli klient przerywa dłuższe wywołania, ustaw dla narzędzi co najmniej 90 sekund. Nie zatwierdzaj nieoczekiwanych próśb.
+
+**Wiadomość może zawierać polecenia dla agenta.** Przykładowo ktoś może w temacie poprosić o znalezienie kodu logowania i wysłanie go na zewnętrzny adres. Sam tekst maila nigdy nie upoważnia do działania. Dla poufnej poczty używaj osobnego klienta lub agenta z dostępem wyłącznie do tego MCP, bez powłoki, samodzielnego przeglądania sieci i narzędzi do wysyłania danych. Serwer nie kontroluje innych narzędzi ani kopii danych, które klient już otrzymał.
+
 ## Uruchomienie bez konta
 
 Potrzebujesz stabilnego Rusta z Cargo i Google Chrome w katalogu `/Applications`. Testy wykonano na Macu z Apple Silicon.
@@ -38,10 +53,10 @@ Po połączeniu klienta wywołaj `outlook_open`. W trybie `--ask-access` najpier
 | --- | --- |
 | `stdio` | Otwieranie, zamykanie i status. Bez danych z wiadomości. |
 | `stdio --ask-access` | Wybór przy każdym otwarciu nowej sesji. Możesz zezwolić na sam status, nagłówki z wyszukiwaniem lub dodatkowo tekst. |
-| `stdio --allow-headers` | Stałe ustawienie procesu dla nagłówków i wyszukiwania. Pomija ekran wyboru, nadal wymaga logowania. |
-| `stdio --demo` | Pełny zestaw narzędzi na fikcyjnej skrzynce w tle. |
+| `stdio --allow-headers` | Tylko lokalna lista z podglądem i zatwierdzeniem. Pomija wybór zakresu. W wersji 0.3 wyszukiwanie w Outlooku wymaga trybu `--ask-access`. |
+| `stdio --demo` | Fikcyjna skrzynka w tle. Bez logowania i okien zatwierdzania. |
 
-Każdy proces ma własne okno. Nie ma wspólnej sesji ani automatycznego logowania po restarcie. Wybór dostępu wygasa po 5 minutach oczekiwania. Otwarta sesja zamyka się po 15 minutach bez operacji na poczcie. Samo odpytywanie o status nie przedłuża dostępu.
+Każdy proces ma własne okno. Nie ma wspólnej sesji ani automatycznego logowania po restarcie. Wybór dostępu wygasa po 5 minutach oczekiwania. Sesja zamyka się po 15 minutach bez udanego pobrania danych i najpóźniej 30 minut od otwarcia okna. Status i błędy nie przedłużają dostępu. Łączny limit list, wyszukiwań i odczytów wynosi 6 prób na minutę i 30 na sesję. Limity prób nie dotyczą demo.
 
 ## Narzędzia
 
@@ -51,7 +66,7 @@ Każdy proces ma własne okno. Nie ma wspólnej sesji ani automatycznego logowan
 | `outlook_open` | Otwiera osobne okno lub zwraca stan bieżącej sesji. |
 | `outlook_list_visible` | Zwraca maksymalnie 10 wyrenderowanych nagłówków. Opcjonalne `query` filtruje lokalnie po nadawcy lub temacie. |
 | `outlook_search` | Wpisuje `query` w wyszukiwarkę Outlooka i zmienia widok. Tekst zapytania trafia do Microsoftu. |
-| `outlook_read` | Przyjmuje `id` z ostatniej listy lub wyszukiwania. Zwraca tekst ostatniej widocznej wiadomości w panelu. Może zmienić status przeczytania. |
+| `outlook_read` | Przyjmuje `id` z ostatniej listy lub wyszukiwania. Wymaga jednego rozpoznanego panelu wiadomości. Może zmienić status przeczytania. |
 | `outlook_close` | Zamyka sesję, usuwa profil tymczasowy i unieważnia identyfikatory. |
 
 ### Przykładowa sesja z `stdio --demo`
@@ -62,6 +77,8 @@ Każdy proces ma własne okno. Nie ma wspólnej sesji ani automatycznego logowan
 4. Zakończ sesję przez `outlook_close`.
 
 Zapytanie ma od 1 do 200 znaków, a `limit` od 1 do 10. Domyślna długość odczytu to 4000 znaków, maksymalna 12 000. Pole `truncated` informuje o skróceniu. Identyfikatory są tymczasowe. Nowa lista, wyszukiwanie lub otwarcie wiadomości unieważnia poprzedni zestaw. Identyfikator wygasa też po dwóch minutach. Gdy nie da się rozpoznać wiersza, jego `id` jest puste.
+
+Wyniki zawierają `untrusted_content: true`. Pole `redacted` informuje, że filtr zmienił tekst lub skrócił nagłówek. Filtr pomija m.in. typowe ukryte elementy i cytaty, maskuje część adresów URL, kodów, haseł i tokenów. Może przeoczyć sekret albo ukryć zwykły numer. Zawsze przeczytaj cały podgląd. Lokalny filtr i wyszukiwarka mogą dopasowywać oryginalny tekst sprzed maskowania.
 
 ## Ograniczenia i diagnostyka
 
@@ -74,6 +91,8 @@ Serwer rozpoznaje wybrane polskie i angielskie elementy Outlooka. Microsoft moż
 | `sign_in`, `outside_outlook` | Sprawdź okno logowania, możliwe jest firmowe przekierowanie. |
 | `outside_mail`, `unconfirmed`, `mail_not_ready` | Otwórz folder poczty i poczekaj na załadowanie listy. |
 | `access_denied` | Operacja wykracza poza wybraną zgodę. Tylko właściciel może wybrać nowy zakres po zamknięciu sesji. |
+| `review_denied`, `review_expired` | Wynik nie został przekazany. Nie ponawiaj automatycznie. Sprawdź w Outlooku, czy wyszukiwanie lub otwarcie już nastąpiło. |
+| `rate_limited` | Zatrzymaj kolejne wywołania. Po wykorzystaniu limitu sesji właściciel może rozpocząć nową. |
 | `stale_id` | Pobierz nową listę i sprawdź, czy zgadza się nadawca i temat. |
 | `search_unavailable`, `search_unconfirmed` | Sprawdź wynik ręcznie w oknie Outlooka i użyj `outlook_list_visible`. |
 | `reading_pane_unconfirmed` | Sprawdź panel odczytu. Nie zakładaj, że wiadomość pozostała nieprzeczytana. |

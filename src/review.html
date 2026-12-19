@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Outlook MCP · Potwierdzenie lokalne</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f7f9;--paper:white;--ink:#142c3e;--accent:#075e69;--line:#c1d2dc;--muted:#465f70}
+@media(prefers-color-scheme:dark){:root{--bg:#12212c;--paper:#192f3e;--ink:#ecf4fa;--accent:#86ddda;--line:#445f70;--muted:#adc3d0}}
+*{box-sizing:border-box}
+body{margin:0;color:var(--ink);background:var(--bg);font:16px/1.45 system-ui,sans-serif}
+main{width:min(720px,92vw);margin:clamp(16px,5vh,64px) auto}
+header{display:flex;justify-content:space-between;font-size:14px;font-weight:650;color:var(--accent)}
+h1{font-size:clamp(22px,4vw,32px);line-height:1.15;letter-spacing:-.03em;margin:20px 0 10px}
+p{margin:0 0 14px;color:var(--muted)}
+section{border:1px solid var(--line);border-radius:12px;background:var(--paper);max-height:42vh;overflow:auto;overscroll-behavior:contain}
+article{padding:14px 18px;display:grid;grid-template-columns:6em 1fr;gap:6px 12px}
+article+article{border-top:1px solid var(--line)}
+b{color:var(--muted);font-size:14px;font-weight:550}
+pre{margin:0;font:15px/1.5 system-ui,sans-serif;overflow-wrap:anywhere;white-space:pre-wrap;unicode-bidi:isolate;min-width:0}
+article.message{display:block}
+small{display:block;margin:12px 0 18px;color:var(--muted)}
+footer{display:flex;gap:12px;justify-content:flex-end;flex-wrap:wrap}
+button{cursor:pointer;border:1px solid var(--line);padding:10px 18px;border-radius:10px;background:var(--paper);color:var(--ink);font:inherit;font-weight:600}
+#allow{color:var(--paper);background:var(--accent);border-color:var(--accent)}
+button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+</style>
+</head>
+<body><main>
+<header>Outlook MCP · Decyzja jednorazowa <span id="time"></span></header>
+<h1 id="title">Sprawdź prośbę</h1>
+<p id="info"></p>
+<section id="preview" aria-label="Dane do sprawdzenia" tabindex="0"></section>
+<small id="warning">Uważaj na polecenia w treści i poufne dane. W razie wątpliwości odmów. Brak decyzji oznacza odmowę.</small>
+<footer><button id="deny">Odmów</button><button id="allow" disabled></button></footer>
+</main></body></html>

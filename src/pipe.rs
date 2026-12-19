@@ -115,6 +115,18 @@ impl Chrome {
                     .as_str()
                     .ok_or_else(|| io::Error::other("No Chrome session"))?
                     .to_owned();
+                // Chrome's startup incognito tab is not a CDP-created context.
+                // Apply the denial both to the browser and the attached page.
+                browser.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))?;
+                browser.call("Page.setDownloadBehavior", json!({"behavior":"deny"}))?;
+                if offline {
+                    browser.call(
+                        "Network.emulateNetworkConditions",
+                        json!({
+                            "offline":true,"latency":0,"downloadThroughput":0,"uploadThroughput":0
+                        }),
+                    )?;
+                }
                 return Ok(browser);
             }
             if Instant::now() > deadline {

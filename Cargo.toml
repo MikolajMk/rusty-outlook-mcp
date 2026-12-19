@@ -1,12 +1,13 @@
 [package]
 name = "outlook-mcp"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "Local MCP server for Outlook Web with an isolated Chrome session"
 
 [dependencies]
 libc = "0.2"
+regex = "1"
 rustix = { version = "1.1", features = ["event"] }
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io"] }
 serde = { version = "1", features = ["derive"] }

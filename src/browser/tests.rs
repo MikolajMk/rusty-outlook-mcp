@@ -191,3 +191,158 @@ fn expired_ids_and_ambiguous_headers_cannot_open_mail() {
     assert_eq!(page["headers"][0]["id"], Value::Null);
     assert!(!page.to_string().contains("unrecognized"));
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn denial_stops_external_effects_and_withholds_already_opened_text() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let denied = Err(Failure::ReviewDenied);
+    let search = Request::Search {
+        query: "never submit".into(),
+        limit: 2,
+    };
+    assert_eq!(
+        b.reviewed_data(search, |_| Err(Failure::ReviewDenied)),
+        denied
+    );
+    assert_eq!(
+        b.evaluate(
+            "function(){return document.querySelector('input').value}",
+            Value::Null
+        )
+        .unwrap(),
+        ""
+    );
+    let list = Request::List {
+        limit: 1,
+        query: None,
+    };
+    assert_eq!(
+        b.reviewed_data(list.clone(), |_| Err(Failure::ReviewDenied)),
+        denied
+    );
+    let page = b.reviewed_data(list, |_| Ok(())).unwrap();
+    let read = Request::Read {
+        id: page["headers"][0]["id"].as_str().unwrap().into(),
+        max_chars: 100,
+    };
+    assert_eq!(
+        b.reviewed_data(read.clone(), |_| Err(Failure::ReviewDenied)),
+        denied
+    );
+    assert_eq!(
+        b.evaluate(
+            "function(){return document.querySelector('main').childElementCount}",
+            Value::Null
+        )
+        .unwrap(),
+        0
+    );
+    assert_eq!(
+        b.reviewed_data(read.clone(), |review| match review {
+            Review::Open { .. } => Ok(()),
+            Review::Share { .. } => Err(Failure::ReviewDenied),
+            _ => panic!("unexpected approval"),
+        }),
+        denied
+    );
+    assert_eq!(b.reviewed_data(read, |_| Ok(())), Err(Failure::StaleId));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn hidden_content_attributes_links_and_codes_do_not_cross_the_review_boundary() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.evaluate(
+        r#"function(){
+        const row = document.querySelector('[role=option]');
+        row.children[0].title = 'HIDDEN_ADDRESS';
+        row.children[1].innerHTML = 'Kod 123456<span hidden>HIDDEN_SUBJECT</span>';
+        row.children[2].title = 'HIDDEN_DATE';
+        row.click();
+        document.querySelector('main div').innerHTML = 'visible' +
+            '<span aria-hidden="true">HIDDEN_ARIA</span>' +
+            '<span hidden>HIDDEN_ATTRIBUTE</span>' +
+            '<blockquote>HIDDEN_QUOTE</blockquote>' +
+            '<a href="https://invalid.example/path"> link</a>' +
+            '<input value="HIDDEN_FIELD"> login 652347 https://invalid.example/path';
+        const style = document.createElement('span');
+        style.textContent = 'HIDDEN_OPACITY';
+        style.style.opacity = '0';
+        document.querySelector('main div').append(style);
+        return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    let mut confirm = |review: Review<'_>| {
+        let data = serde_json::to_string(&review).unwrap();
+        for prohibited in [
+            "HIDDEN_",
+            "123456",
+            "652347",
+            "invalid.example",
+            "Private preview",
+        ] {
+            assert!(
+                !data.contains(prohibited),
+                "field was disclosed: {prohibited}"
+            );
+        }
+        Ok(())
+    };
+    let page = b
+        .reviewed_data(
+            Request::List {
+                query: None,
+                limit: 1,
+            },
+            &mut confirm,
+        )
+        .unwrap();
+    assert_eq!(page["redacted"], true);
+    let id = page["headers"][0]["id"].as_str().unwrap().into();
+    let result = b
+        .reviewed_data(Request::Read { id, max_chars: 300 }, confirm)
+        .unwrap();
+    assert_eq!(result["redacted"], true);
+    assert!(
+        result["message"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("visible link")
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn changed_or_ambiguous_panes_never_reach_the_agent() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for modification in [
+        "document.querySelector('main').append(document.querySelector('main div').cloneNode(true))",
+        "document.querySelector('main div').dataset.convid='wrong'",
+        "row.querySelector('.TtcXM').textContent='substituted'",
+    ] {
+        b.chrome
+            .call(
+                "Runtime.evaluate",
+                json!({"expression":format!(r#"
+            render('');
+            {{
+              const row=document.querySelector('[role=option]');
+              const open=row.onclick;
+              row.onclick=()=>{{open();{modification};}};
+            }}"#)}),
+            )
+            .unwrap();
+        let data = b.headers("list", 1, None).unwrap();
+        let id = data["headers"][0]["id"].as_str().unwrap().into();
+        assert_eq!(
+            b.reviewed_data(Request::Read { id, max_chars: 10 }, |r| {
+                assert!(matches!(r, Review::Open { .. }));
+                Ok(())
+            }),
+            Err(Failure::ReadingPaneUnconfirmed)
+        );
+    }
+}

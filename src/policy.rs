@@ -20,6 +20,11 @@ pub enum Mode {
 }
 
 impl Mode {
+    pub fn allows(self, request: &Request) -> bool {
+        request.access() <= self.ceiling()
+            && !(self == Self::Headers && matches!(request, Request::Search { .. }))
+    }
+
     pub fn ceiling(self) -> Access {
         match self {
             Self::Status => Access::Status,
@@ -63,11 +68,7 @@ fn default_chars() -> u16 {
 }
 
 fn safe_query(q: &str) -> bool {
-    !q.trim().is_empty()
-        && q.chars().count() <= 200
-        && !q
-            .chars()
-            .any(|c| c.is_control() || matches!(c,'\u{2028}'..='\u{202E}'|'\u{2066}'..='\u{2069}'))
+    !q.trim().is_empty() && q.chars().count() <= 200 && !q.chars().any(crate::privacy::invisible)
 }
 
 pub fn valid_id(id: &str) -> bool {
@@ -138,6 +139,9 @@ mod tests {
             json!({"limit":1.5}),
             json!({"query":"  "}),
             json!({"query":"a\nb"}),
+            json!({"query":"a\u{200b}b"}),
+            json!({"query":"a\u{202e}b"}),
+            json!({"query":"a\u{e0062}b"}),
             json!({"query":null}),
             json!({"query":"z".repeat(201)}),
             json!({"url":"https://example.org"}),

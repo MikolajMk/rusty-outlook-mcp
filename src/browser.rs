@@ -2,6 +2,9 @@
 //! unexpected fields, exception descriptions or Chrome identifiers to a client.
 use crate::pipe::Chrome;
 use crate::policy::{Access, Mode, Request, valid_id};
+use crate::privacy::clean;
+mod review;
+pub(crate) use review::Review;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
@@ -56,11 +59,31 @@ struct Headers {
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Header {
+pub(crate) struct Header {
     id: Option<String>,
     sender: Option<String>,
     subject: Option<String>,
     date: Option<String>,
+}
+impl Header {
+    fn filter(&mut self) -> Result<bool> {
+        let mut changed = false;
+        for (field, cap) in [
+            (&mut self.sender, 200),
+            (&mut self.subject, 250),
+            (&mut self.date, 100),
+        ] {
+            if let Some(raw) = field {
+                if raw.chars().count() > cap + 512 {
+                    return Err(Failure::InvalidResponse);
+                }
+                let safe = clean(raw, cap, false);
+                changed |= safe.redacted || safe.truncated;
+                *raw = safe.value;
+            }
+        }
+        Ok(changed)
+    }
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -80,6 +103,9 @@ pub enum Failure {
     InvalidResponse,
     AccessDenied,
     ApprovalRequired,
+    ReviewDenied,
+    ReviewExpired,
+    RateLimited,
     SignIn,
     NetworkError,
     OutsideOutlook,
@@ -98,6 +124,13 @@ impl Failure {
             Self::Closed => "Use outlook_open to begin a new session.",
             Self::BrowserUnavailable => "Check that Google Chrome is installed in /Applications.",
             Self::ApprovalRequired => "Choose access in the local browser window.",
+            Self::ReviewDenied => {
+                "No permission for this request. Do not retry. A message may already have been opened or a search submitted."
+            }
+            Self::ReviewExpired => {
+                "Local review expired. No data released. Do not retry automatically."
+            }
+            Self::RateLimited => "Request limit reached. Stop and wait for the owner.",
             Self::AccessDenied => "This session does not allow that operation.",
             Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
             Self::OutsideOutlook | Self::OutsideMail | Self::MailNotReady => {
@@ -229,7 +262,50 @@ impl Browser {
         let raw = self.evaluate(INSPECT, json!({"action":"status"}))?;
         serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)
     }
-    pub fn data(&mut self, request: Request) -> Result<Value> {
+    // Keep approval and execution on one worker. Review the same immutable
+    // request and result that cross each boundary, never a later re-fetch.
+    pub fn reviewed_data(
+        &mut self,
+        request: Request,
+        mut confirm: impl FnMut(Review<'_>) -> Result<()>,
+    ) -> Result<Value> {
+        let filter = match &request {
+            Request::Search { query, limit } => {
+                confirm(Review::Search {
+                    query,
+                    limit: *limit,
+                })?;
+                Some(query.clone())
+            }
+            Request::Read { id, max_chars } => {
+                let raw = self.evaluate(INSPECT, json!({"action":"describe","id":id}))?;
+                let mut header: Header =
+                    serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+                if header.id.as_ref() != Some(id) {
+                    return Err(Failure::StaleId);
+                }
+                header.filter()?;
+                confirm(Review::Open {
+                    header: &header,
+                    max_chars: *max_chars,
+                })?;
+                None
+            }
+            Request::List { query, .. } => query.clone(),
+            _ => return Err(Failure::AccessDenied),
+        };
+        let result = self.data(request)?;
+        confirm(Review::Share {
+            result: &result,
+            filter: filter.as_deref(),
+        })?;
+        if self.status()?.state != State::MailList {
+            return Err(Failure::TabChanged);
+        }
+        Ok(result)
+    }
+
+    fn data(&mut self, request: Request) -> Result<Value> {
         match request {
             Request::List { limit, query } => self.headers("list", limit, query),
             Request::Search { limit, query } => self.headers("search", limit, Some(query)),
@@ -238,14 +314,20 @@ impl Browser {
                     INSPECT,
                     json!({"action":"read","id":id,"max_chars":max_chars}),
                 )?;
-                let body: Body =
+                let mut body: Body =
                     serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
                 if body.scope != "last_visible_message"
-                    || body.text.chars().count() > usize::from(max_chars)
+                    || body.text.chars().count() > usize::from(max_chars) + 512
                 {
                     return Err(Failure::InvalidResponse);
                 }
-                Ok(json!({"message":body,"untrusted_content":true}))
+                let safe = clean(&body.text, usize::from(max_chars), true);
+                if safe.value.trim().is_empty() {
+                    return Err(Failure::ReadingPaneUnconfirmed);
+                }
+                body.text = safe.value;
+                body.truncated |= safe.truncated;
+                Ok(json!({"message":body,"untrusted_content":true,"redacted":safe.redacted}))
             }
             _ => Err(Failure::AccessDenied),
         }
@@ -257,20 +339,23 @@ impl Browser {
             INSPECT,
             json!({"action":action,"limit":limit,"query":query,"batch":batch}),
         )?;
-        let page: Headers = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+        let mut page: Headers =
+            serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
         if page.headers.len() > usize::from(limit)
             || page.headers.iter().enumerate().any(|(i, h)| {
                 h.id.as_ref()
                     .is_some_and(|id| !valid_id(id) || id != &format!("{batch}-{i}"))
-                    || h.sender.as_ref().is_some_and(|v| v.chars().count() > 200)
-                    || h.subject.as_ref().is_some_and(|v| v.chars().count() > 250)
-                    || h.date.as_ref().is_some_and(|v| v.chars().count() > 100)
             })
         {
             return Err(Failure::InvalidResponse);
         }
+        let mut redacted = false;
+        for header in &mut page.headers {
+            redacted |= header.filter()?;
+        }
         Ok(
-            json!({"headers":page.headers,"more_rendered":page.more_rendered,"untrusted_content":true}),
+            json!({"headers":page.headers,"more_rendered":page.more_rendered,
+            "untrusted_content":true,"redacted":redacted}),
         )
     }
     pub fn exited(&mut self) -> bool {

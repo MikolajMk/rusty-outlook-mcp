@@ -3,6 +3,7 @@ mod browser;
 mod mcp;
 mod pipe;
 mod policy;
+mod privacy;
 mod session;
 
 use browser::{Browser, State};
@@ -13,7 +14,7 @@ use std::time::{Duration, Instant};
 const HELP: &str = "rusty-outlook-mcp
   stdio                   status-only MCP server
   stdio --ask-access      choose access locally for each new session
-  stdio --allow-headers   allow listing and searching headers
+  stdio --allow-headers   review visible headers locally, no server search
   stdio --demo            isolated headless Chrome with fictional mail
   probe                   interactively check Outlook Web for up to 10 minutes
   smoke                   verify reachability of Microsoft sign-in
