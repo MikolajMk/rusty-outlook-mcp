@@ -38,12 +38,20 @@ struct Panel: View {
                         .help("Czas do zamknięcia sesji")
                 }
             }
-            if model.peers.count > 1 {
-                Picker("Klient", selection: Binding(get: { peer?.pid ?? 0 }, set: model.follow)) {
+            if model.peers.count > 1, let peer {
+                Menu {
                     ForEach(model.peers) { session in
-                        Text("PID \(String(session.pid)) · \(session.status)").tag(session.pid)
+                        Button {
+                            model.follow(session.pid)
+                        } label: {
+                            let title = "PID \(session.pid) · \(session.status)"
+                            if peer.pid == session.pid { Label(title, systemImage: "checkmark") }
+                            else { Text(title) }
+                        }
                     }
-                }
+                } label: {
+                    Label("Klient MCP · PID \(String(peer.pid))", systemImage: "desktopcomputer")
+                }.disabled(model.busy)
             }
             Picker("Widok", selection: $model.history) {
                 Text("Dostęp").tag(false)

@@ -28,8 +28,18 @@ struct MenuTests {
         for policy in Policy.allCases {
             precondition(NSImage(systemSymbolName: policy.symbol, accessibilityDescription: nil) != nil)
         }
-        for state in ["offline", "active", "history"] {
+        for state in ["offline", "active", "history", "multiple"] {
             if state == "active" { model.peers = [session] }
+            if state == "multiple" {
+                var other = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+                other["pid"] = 43
+                other["paused"] = true
+                model.peers.append(try decoder.decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: other)))
+                model.follow(43)
+                precondition(model.current?.status == "Dostęp wstrzymany")
+                model.follow(42)
+                precondition(model.current == session)
+            }
             model.history = state == "history"
             let panel = Panel(model: model, quit: {})
             let view = NSHostingView(rootView: panel.background(Color(nsColor: .windowBackgroundColor)))
