@@ -1,0 +1,108 @@
+import AppKit
+import SwiftUI
+
+@MainActor
+final class MenuModel: ObservableObject {
+    @Published var peers: [Snapshot] = []
+    @Published var selected: Int32?
+    @Published var choice = Policy.restricted
+    @Published var history = false
+    @Published private(set) var warning: String?
+    @Published private(set) var busy = false
+    private let control = Control()
+    private var generation = 0
+    private var polling: Task<Void, Never>?
+    private var activity: NSObjectProtocol?
+    var onRefresh: (() -> Void)?
+
+    var current: Snapshot? { peers.first { $0.pid == selected } ?? peers.first }
+    var policy: Policy {
+        if let current, current.active { return current.policy }
+        return choice
+    }
+
+    func follow(_ pid: Int32) {
+        selected = pid
+        warning = nil
+        choice = .restricted
+        history = false
+    }
+
+    func start() {
+        polling = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self else { return }
+                await refresh()
+                try? await Task.sleep(for: .seconds(peers.isEmpty ? 2 : 1))
+            }
+        }
+    }
+
+    func refresh() async {
+        guard !busy else { return }
+        let stamp = generation
+        let live = await control.scan()
+        guard stamp == generation else { return }
+        if peers != live { peers = live }
+        if selected == nil {
+            selected = live.first?.pid
+        } else if !live.contains(where: { $0.pid == selected }) {
+            if let pid = live.first?.pid { follow(pid) }
+            else { selected = nil; choice = .restricted; history = false }
+        }
+        let needsLease = live.contains { $0.active || $0.phase == .starting }
+        if needsLease && activity == nil {
+            activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
+                reason: "Monitorowanie dostępu do poczty")
+        } else if !needsLease, let activity {
+            ProcessInfo.processInfo.endActivity(activity)
+            self.activity = nil
+        }
+        onRefresh?()
+    }
+
+    func send(_ action: Command.Action, to peer: Snapshot, policy: Policy? = nil) {
+        guard !busy else { return }
+        busy = true
+        generation += 1
+        warning = nil
+        Task {
+            let cmd = Command(action: action, revision: peer.revision, policy: policy)
+            let result = await control.request(peer.pid, cmd)
+            if let result, result.accepted {
+                if let index = peers.firstIndex(where: { $0.pid == peer.pid }) { peers[index] = result }
+                if action == .end { choice = .restricted }
+            } else {
+                warning = "Stan sesji się zmienił. Sprawdź bieżący tryb."
+            }
+            busy = false
+            await refresh()
+        }
+    }
+
+    func choose(_ mode: Policy) {
+        guard let peer = current, peer.active else {
+            if mode != .full { choice = mode }
+            return
+        }
+        guard !peer.paused, mode != peer.policy else { return }
+        if mode == .full {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Włączyć pełny odczyt na 10 minut?"
+            alert.informativeText = "Agent może bez pytań wyszukiwać i czytać wiadomości, także z otwartej skrzynki współdzielonej. Tekst trafi do klienta AI. Zapytania trafią do Microsoftu. Outlook może oznaczyć wiadomości jako przeczytane. Po 10 minutach wróci tryb ograniczony."
+            alert.addButton(withTitle: "Anuluj")
+            alert.addButton(withTitle: "Włącz pełny odczyt")
+            guard alert.runModal() == .alertSecondButtonReturn else { return }
+        }
+        send(.select, to: peer, policy: mode)
+    }
+
+    func endAll() async {
+        polling?.cancel()
+        generation += 1
+        for peer in await control.scan() where peer.phase != .closed {
+            _ = await control.request(peer.pid, Command(action: .end, revision: peer.revision))
+        }
+    }
+}

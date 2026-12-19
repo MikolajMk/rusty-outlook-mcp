@@ -28,12 +28,16 @@ function render(payload) {
   };
   if (review.kind === 'search') {
     describe('Wysłać to zapytanie do Outlooka?',
-      'Microsoft otrzyma poniższy tekst i może zapisać go w historii. Wyniki sprawdzisz przed udostępnieniem agentowi.',
+      payload.single ? 'Microsoft może zapisać zapytanie w historii. Agent od razu otrzyma nagłówki wyników.' :
+        'Microsoft otrzyma poniższy tekst i może zapisać go w historii. Wyniki sprawdzisz przed udostępnieniem agentowi.',
       'Wyszukaj raz');
     entry('Zapytanie', review.query);
     entry('Limit', String(review.limit));
   } else if (review.kind === 'open') {
-    describe('Otworzyć tę wiadomość?',
+    if (payload.single) describe('Udostępnić tę wiadomość agentowi?',
+      'Outlook może oznaczyć ją jako przeczytaną. Po otwarciu agent od razu otrzyma przefiltrowany tekst do wskazanego limitu.',
+      'Otwórz i udostępnij raz');
+    else describe('Otworzyć tę wiadomość?',
       'Outlook może oznaczyć ją jako przeczytaną. Przed przekazaniem tekstu agentowi zobaczysz osobny podgląd.',
       'Otwórz raz');
     header(review.header);

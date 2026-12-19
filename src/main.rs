@@ -1,6 +1,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 mod browser;
 mod mcp;
+mod menu;
 mod pipe;
 mod policy;
 mod privacy;
@@ -13,6 +14,7 @@ use std::time::{Duration, Instant};
 
 const HELP: &str = "rusty-outlook-mcp
   stdio                   status-only MCP server
+  stdio --menu            use the bundled macOS menu to control a session
   stdio --ask-access      choose access locally for each new session
   stdio --allow-headers   review visible headers locally, no server search
   stdio --demo            isolated headless Chrome with fictional mail
@@ -29,6 +31,7 @@ fn main() -> io::Result<()> {
         .as_slice()
     {
         ["stdio"] => mcp::serve(Mode::Status),
+        ["stdio", "--menu"] => mcp::serve(Mode::Menu),
         ["stdio", "--ask-access"] => mcp::serve(Mode::Ask),
         ["stdio", "--allow-headers"] => mcp::serve(Mode::Headers),
         ["stdio", "--demo"] => mcp::serve(Mode::Demo),

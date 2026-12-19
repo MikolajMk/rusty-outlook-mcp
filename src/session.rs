@@ -1,6 +1,7 @@
 //! Chrome is owned by a single worker. Serialize UI actions and bound the queue
 //! so cancelled requests cannot accumulate or run after a session closes.
 use crate::browser::{Browser, Failure};
+use crate::menu::{Controller, Listener, Phase, Policy};
 use crate::policy::{Access, Mode, Request};
 use serde_json::{Value, json};
 use std::sync::{
@@ -49,6 +50,8 @@ pub struct Work {
 
 struct Session {
     mode: Mode,
+    menu: Option<Controller>,
+    last_poll: Option<Instant>,
     browser: Option<Browser>,
     access: Option<Access>,
     started: Instant,
@@ -59,6 +62,8 @@ impl Session {
     fn new(mode: Mode) -> Self {
         Self {
             mode,
+            menu: (mode == Mode::Menu).then(Controller::default),
+            last_poll: None,
             browser: None,
             access: None,
             started: Instant::now(),
@@ -67,11 +72,52 @@ impl Session {
         }
     }
     fn close(&mut self) {
+        if let Some(menu) = &self.menu {
+            menu.closed(None);
+        }
+        self.last_poll = None;
         self.access = None;
         self.browser = None;
         self.budget = Budget::default();
     }
+    fn sync_menu(&mut self) {
+        let Some(menu) = &self.menu else { return };
+        match menu.phase() {
+            Phase::Closing => {
+                self.close();
+                return;
+            }
+            Phase::Starting => {
+                // Only an authenticated local menu action can reach this branch.
+                match Browser::start(Mode::Status, false) {
+                    Ok(browser) => {
+                        self.browser = Some(browser);
+                        self.started = Instant::now();
+                        self.last_use = self.started;
+                        self.access = Some(Access::Read);
+                        menu.running(self.started + IDLE);
+                    }
+                    Err(e) => menu.closed(Some(e)),
+                }
+            }
+            Phase::Running => {}
+            _ => return,
+        }
+        if let Some(browser) = &mut self.browser
+            && self
+                .last_poll
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            let state = browser.status().ok().map(|s| s.state);
+            menu.update(
+                state,
+                (self.started + MAX_SESSION).min(self.last_use + IDLE),
+            );
+            self.last_poll = Some(Instant::now());
+        }
+    }
     fn maintain(&mut self) {
+        self.sync_menu();
         let Some(b) = self.browser.as_mut() else {
             return;
         };
@@ -100,6 +146,13 @@ impl Session {
     }
 
     fn perform(&mut self, req: Request, cancelled: impl Fn() -> bool) -> Response {
+        let response = self.dispatch(req.clone(), cancelled);
+        if let Some(menu) = &self.menu {
+            menu.history(&req, &response);
+        }
+        response
+    }
+    fn dispatch(&mut self, req: Request, cancelled: impl Fn() -> bool) -> Response {
         if req == Request::Close {
             self.close()
         } else {
@@ -109,13 +162,39 @@ impl Session {
             return Err(Failure::Cancelled);
         }
         if req == Request::Open && self.browser.is_none() {
-            self.browser = Some(Browser::start(self.mode, false)?);
-            self.access = (self.mode != Mode::Ask).then(|| self.mode.ceiling());
-            self.started = Instant::now();
-            self.last_use = self.started;
+            if let Some(menu) = &self.menu {
+                menu.request();
+            } else {
+                self.browser = Some(Browser::start(self.mode, false)?);
+                self.access = (self.mode != Mode::Ask).then(|| self.mode.ceiling());
+                self.started = Instant::now();
+                self.last_use = self.started;
+            }
         }
         let status = matches!(req, Request::Status | Request::Open | Request::Close);
         let demo = self.mode == Mode::Demo;
+        if let Some(menu) = &self.menu {
+            let details = menu.details();
+            if details["phase"] != "running" || details["paused"] == true {
+                let state = match details["phase"].as_str() {
+                    Some("running") => "paused",
+                    Some("requested") => "approval_required",
+                    Some("starting") => "starting",
+                    _ => "closed",
+                };
+                return if status {
+                    Ok(
+                        json!({"state":state,"access":null,"menu":details,"demo":false,"version":VERSION}),
+                    )
+                } else {
+                    Err(match state {
+                        "paused" => Failure::AccessDenied,
+                        "approval_required" => Failure::ApprovalRequired,
+                        _ => Failure::Closed,
+                    })
+                };
+            }
+        }
         let Some(browser) = self.browser.as_mut() else {
             if status {
                 return Ok(json!({"state":"closed","demo":demo,"access":null,"version":VERSION}));
@@ -138,8 +217,21 @@ impl Session {
             reply["access"] = json!(access);
             reply["demo"] = json!(demo);
             reply["version"] = json!(VERSION);
+            if let Some(menu) = &self.menu {
+                reply["menu"] = menu.details();
+                reply["access"] = if reply["menu"]["policy"] == "headers" {
+                    json!("headers")
+                } else {
+                    json!("read")
+                };
+            }
             return Ok(reply);
         }
+        let policy = match &self.menu {
+            Some(menu) => menu.authorize(&req)?,
+            None if demo => Policy::Full,
+            None => Policy::Strict,
+        };
         if !demo {
             self.budget.reserve(Instant::now())?;
         }
@@ -155,14 +247,17 @@ impl Session {
         };
         let response = browser.reviewed_data(req, |decision| {
             active()?;
-            if !demo {
-                decision.confirm(active)?;
+            if policy.asks(&decision) {
+                decision.confirm(policy == Policy::Restricted, active)?;
             }
             active()
         });
         active()?;
         match response {
-            Ok(_) => self.last_use = Instant::now(),
+            Ok(_) => {
+                self.last_use = Instant::now();
+                self.last_poll = None;
+            }
             Err(Failure::ReviewDenied | Failure::ReviewExpired) => {
                 self.budget.denied = Some(Instant::now());
             }
@@ -173,11 +268,13 @@ impl Session {
 }
 
 pub struct Worker {
+    _listener: Option<Listener>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 pub struct Queue {
-    sender: mpsc::SyncSender<Work>,
+    sender: mpsc::SyncSender<(Work, Option<uuid::Uuid>)>,
+    menu: Option<Controller>,
     revoke: Arc<AtomicBool>,
 }
 impl Queue {
@@ -186,15 +283,27 @@ impl Queue {
         if work.request == Request::Close {
             self.revoke.store(true, Ordering::Release);
         }
-        self.sender.try_send(work)
+        let revision = if work.request.access() > Access::Status {
+            self.menu.as_ref().map(Controller::revision)
+        } else {
+            None
+        };
+        self.sender.try_send((work, revision)).map_err(|e| match e {
+            mpsc::TrySendError::Full((work, _)) => mpsc::TrySendError::Full(work),
+            mpsc::TrySendError::Disconnected((work, _)) => mpsc::TrySendError::Disconnected(work),
+        })
     }
 }
 impl Worker {
     pub fn spawn(mode: Mode) -> std::io::Result<(Self, Queue)> {
-        let (send, recv) = mpsc::sync_channel::<Work>(1);
+        let (send, recv) = mpsc::sync_channel(1);
+        let mut session = Session::new(mode);
+        let menu = session.menu.clone();
+        let listener = menu.clone().map(Listener::start).transpose()?;
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let queue = Queue {
+            menu: menu.clone(),
             sender: send,
             revoke: Arc::new(AtomicBool::new(false)),
         };
@@ -202,19 +311,21 @@ impl Worker {
         let thread = std::thread::Builder::new()
             .name("outlook-session".into())
             .spawn(move || {
-                let mut session = Session::new(mode);
                 while !done.load(Ordering::Acquire) {
                     if revoke.swap(false, Ordering::AcqRel) {
                         session.close();
                     }
                     match recv.recv_timeout(Duration::from_millis(250)) {
-                        Ok(job) => {
+                        Ok((job, revision)) => {
                             if !job.reply.is_closed() && !done.load(Ordering::Acquire) {
                                 let closing = job.request == Request::Close;
                                 let response = session.perform(job.request, || {
                                     job.reply.is_closed()
                                         || done.load(Ordering::Acquire)
                                         || (!closing && revoke.load(Ordering::Acquire))
+                                        || revision.is_some_and(|r| {
+                                            menu.as_ref().is_none_or(|m| m.revision() != r)
+                                        })
                                 });
                                 let _ = job.reply.send(response);
                             }
@@ -226,6 +337,7 @@ impl Worker {
             })?;
         Ok((
             Self {
+                _listener: listener,
                 stop,
                 thread: Some(thread),
             },
@@ -245,6 +357,63 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "offline Chrome"]
+    fn menu_dispatch_enforces_live_policy_on_offline_mail() {
+        let mut s = Session::new(Mode::Menu);
+        let menu = s.menu.clone().unwrap();
+        assert_eq!(
+            s.perform(Request::Open, || false).unwrap()["state"],
+            "approval_required"
+        );
+        assert!(s.browser.is_none());
+        assert!(menu.test_command("start", Some(Policy::Headers)));
+        // Supply a local, synthetic session before any worker dispatch. No navigation.
+        s.browser = Some(Browser::start(Mode::Demo, true).unwrap());
+        s.access = Some(Access::Read);
+        menu.running(Instant::now() + IDLE);
+        let list = Request::List {
+            limit: 1,
+            query: None,
+        };
+        let page = s.perform(list.clone(), || false).unwrap();
+        let id = page["headers"][0]["id"].as_str().unwrap().to_string();
+        let read = Request::Read {
+            id,
+            max_chars: 4000,
+        };
+        assert_eq!(
+            s.perform(read.clone(), || false),
+            Err(Failure::AccessDenied)
+        );
+        let revision = menu.revision();
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        assert_eq!(
+            s.perform(read.clone(), || menu.revision() != revision),
+            Err(Failure::Cancelled)
+        );
+        let body = s.perform(read, || false).unwrap();
+        assert!(body["message"]["text"].as_str().unwrap().contains("Żuraw"));
+        assert!(menu.test_command("pause", None));
+        assert_eq!(
+            s.perform(list.clone(), || false),
+            Err(Failure::AccessDenied)
+        );
+        assert_eq!(
+            s.perform(Request::Open, || false).unwrap()["state"],
+            "paused"
+        );
+        assert!(menu.test_command("resume", None));
+        assert_eq!(
+            s.perform(Request::Status, || false).unwrap()["menu"]["policy"],
+            "restricted"
+        );
+        assert!(s.perform(list, || false).is_ok());
+        assert!(menu.test_command("end", None));
+        s.maintain();
+        assert!(s.browser.is_none());
+        assert_eq!(menu.phase(), Phase::Closed);
+    }
     #[test]
     fn rolling_budget_counts_attempts_and_has_a_finite_session_limit() {
         let start = Instant::now();
@@ -278,6 +447,7 @@ mod tests {
     fn close_revokes_pending_review_even_when_queue_is_full() {
         let (sender, _rx) = mpsc::sync_channel(1);
         let q = Queue {
+            menu: None,
             sender,
             revoke: Arc::new(AtomicBool::new(false)),
         };

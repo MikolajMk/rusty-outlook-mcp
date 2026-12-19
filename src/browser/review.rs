@@ -41,13 +41,13 @@ impl Review<'_> {
         }
     }
 
-    fn display(&self, headless: bool) -> Result<Browser> {
+    fn display(&self, headless: bool, single: bool) -> Result<Browser> {
         let mut window = Browser::blank(headless, true).map_err(|_| Failure::BrowserUnavailable)?;
         window.set_document(PAGE)?;
         let payload = serde_json::to_value(self).map_err(|_| Failure::InvalidResponse)?;
         if window.evaluate(
             RENDER,
-            serde_json::json!({"review":payload, "seconds":self.timeout().as_secs()}),
+            serde_json::json!({"review":payload, "seconds":self.timeout().as_secs(),"single":single}),
         )? != true
         {
             return Err(Failure::ReviewDenied);
@@ -55,9 +55,9 @@ impl Review<'_> {
         Ok(window)
     }
 
-    pub(crate) fn confirm(self, active: impl Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn confirm(self, single: bool, active: impl Fn() -> Result<()>) -> Result<()> {
         active()?;
-        let mut window = self.display(false)?;
+        let mut window = self.display(false, single)?;
         wait_for_owner(&mut window, Instant::now() + self.timeout(), active)
     }
 }

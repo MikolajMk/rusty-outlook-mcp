@@ -1,0 +1,302 @@
+//! Owner-only state for one stdio client. The menu sees operation metadata only.
+//! Every policy change invalidates work already queued or awaiting approval.
+mod transport;
+use crate::browser::{Failure, Review, State};
+use crate::policy::Request;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+pub use transport::Listener;
+use uuid::Uuid;
+
+const FULL: Duration = Duration::from_secs(600);
+const LEASE: Duration = Duration::from_secs(15);
+const REQUEST: Duration = Duration::from_secs(300);
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Policy {
+    Strict,
+    Headers,
+    #[default]
+    Restricted,
+    Full,
+}
+impl Policy {
+    pub fn allows(self, request: &Request) -> bool {
+        self != Self::Headers || !matches!(request, Request::Read { .. } | Request::Search { .. })
+    }
+    pub fn asks(self, review: &Review<'_>) -> bool {
+        match self {
+            Self::Strict => true,
+            Self::Headers | Self::Full => false,
+            Self::Restricted => !matches!(review, Review::Share { .. }),
+        }
+    }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    #[default]
+    Closed,
+    Requested,
+    Starting,
+    Running,
+    Closing,
+}
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum Command {
+    Status,
+    Start { revision: String, policy: Policy },
+    Select { revision: String, policy: Policy },
+    Pause { revision: String },
+    Resume { revision: String },
+    End { revision: String },
+}
+#[derive(Serialize)]
+struct Entry {
+    time: u64,
+    operation: &'static str,
+    outcome: &'static str,
+}
+
+struct Panel {
+    revision: Uuid,
+    phase: Phase,
+    policy: Policy,
+    paused: bool,
+    state: Option<State>,
+    last_ping: SystemTime,
+    full_until: Option<SystemTime>,
+    requested_until: Option<Instant>,
+    expires: Option<Instant>,
+    history: VecDeque<Entry>,
+    error: Option<Failure>,
+}
+impl Default for Panel {
+    fn default() -> Self {
+        Self {
+            revision: Uuid::new_v4(),
+            phase: Phase::Closed,
+            policy: Policy::default(),
+            paused: false,
+            state: None,
+            last_ping: UNIX_EPOCH,
+            full_until: None,
+            requested_until: None,
+            expires: None,
+            history: VecDeque::new(),
+            error: None,
+        }
+    }
+}
+impl Panel {
+    fn record(&mut self, operation: &'static str, outcome: &'static str) {
+        self.history.truncate(7);
+        self.history.push_front(Entry {
+            time: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+            operation,
+            outcome,
+        });
+    }
+    fn change(&mut self, phase: Phase) {
+        self.revision = Uuid::new_v4();
+        self.phase = phase;
+    }
+    fn end(&mut self) {
+        self.change(Phase::Closing);
+        self.paused = false;
+        self.full_until = None;
+        self.policy = Policy::Restricted;
+    }
+    fn tick(&mut self) {
+        if self.phase == Phase::Requested
+            && self.requested_until.is_some_and(|t| Instant::now() >= t)
+        {
+            self.change(Phase::Closed);
+        }
+        if matches!(self.phase, Phase::Starting | Phase::Running)
+            && (self.last_ping.elapsed().map_or(true, |age| age >= LEASE)
+                || self.expires.is_some_and(|t| Instant::now() >= t))
+        {
+            self.end();
+        }
+        if self.full_until.is_some_and(|end| SystemTime::now() >= end) {
+            self.policy = Policy::Restricted;
+            self.full_until = None;
+            self.change(self.phase);
+            self.record("restricted", "expired");
+        }
+    }
+    fn command(&mut self, cmd: Command) -> bool {
+        self.tick();
+        self.last_ping = SystemTime::now();
+        let revision = self.revision.to_string();
+        let running = self.phase == Phase::Running;
+        match cmd {
+            Command::Status => return true,
+            Command::Start {
+                revision: r,
+                policy,
+            } if r == revision
+                && matches!(self.phase, Phase::Requested | Phase::Closed)
+                && policy != Policy::Full =>
+            {
+                self.policy = policy;
+                self.error = None;
+                self.change(Phase::Starting);
+                self.record("start", "ok");
+            }
+            Command::Select {
+                revision: r,
+                policy,
+            } if running && !self.paused && r == revision => {
+                self.policy = policy;
+                self.full_until = (policy == Policy::Full).then(|| SystemTime::now() + FULL);
+                self.change(Phase::Running);
+                self.record(
+                    match policy {
+                        Policy::Full => "full",
+                        Policy::Restricted => "restricted",
+                        Policy::Strict => "strict",
+                        Policy::Headers => "headers",
+                    },
+                    "ok",
+                );
+            }
+            Command::Pause { revision: r } if running && !self.paused && r == revision => {
+                self.paused = true;
+                if self.policy == Policy::Full {
+                    self.policy = Policy::Restricted;
+                    self.full_until = None;
+                }
+                self.change(Phase::Running);
+                self.record("pause", "ok");
+            }
+            Command::Resume { revision: r } if running && self.paused && r == revision => {
+                self.paused = false;
+                self.change(Phase::Running);
+                self.record("resume", "ok");
+            }
+            Command::End { revision: r } if r == revision => self.end(),
+            _ => return false,
+        }
+        true
+    }
+    fn snapshot(&self, accepted: bool) -> Value {
+        json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
+            "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.state,
+            "remaining":self.expires.map(|t|t.saturating_duration_since(Instant::now()).as_secs()),
+            "full_remaining":self.full_until.map(|t|t.duration_since(SystemTime::now()).unwrap_or_default().as_secs()),
+            "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct Controller(Arc<Mutex<Panel>>);
+impl Controller {
+    fn with<T>(&self, f: impl FnOnce(&mut Panel) -> T) -> T {
+        let mut p = self.0.lock().expect("menu state");
+        p.tick();
+        f(&mut p)
+    }
+    fn handle(&self, cmd: Command) -> Value {
+        self.with(|p| {
+            let ok = p.command(cmd);
+            p.snapshot(ok)
+        })
+    }
+    pub fn revision(&self) -> Uuid {
+        self.with(|p| p.revision)
+    }
+    pub fn phase(&self) -> Phase {
+        self.with(|p| p.phase)
+    }
+    pub fn request(&self) {
+        self.with(|p| {
+            if p.phase == Phase::Closed {
+                p.change(Phase::Requested);
+                p.requested_until = Some(Instant::now() + REQUEST);
+                p.error = None;
+            }
+        })
+    }
+    pub fn running(&self, expires: Instant) {
+        self.with(|p| {
+            if p.phase == Phase::Starting {
+                p.change(Phase::Running);
+                p.expires = Some(expires);
+            }
+        })
+    }
+    pub fn update(&self, state: Option<State>, expires: Instant) {
+        self.with(|p| {
+            if p.phase == Phase::Running {
+                p.state = state;
+                p.expires = Some(expires);
+            }
+        })
+    }
+    pub fn closed(&self, error: Option<Failure>) {
+        self.with(|p| {
+            if p.phase != Phase::Closed {
+                p.record("close", if error.is_some() { "error" } else { "ok" });
+            }
+            let history = std::mem::take(&mut p.history);
+            *p = Panel {
+                history,
+                error,
+                ..Default::default()
+            };
+        })
+    }
+    pub fn details(&self) -> Value {
+        self.with(|p| {
+            json!({"policy":p.policy,"paused":p.paused,"phase":p.phase,
+                "connected":p.last_ping.elapsed().is_ok_and(|age|age<LEASE),
+                "full_remaining":p.full_until.map(|t| t.duration_since(SystemTime::now()).unwrap_or_default().as_secs())})
+        })
+    }
+    pub fn authorize(&self, req: &Request) -> Result<Policy, Failure> {
+        self.with(|p| {
+            if p.phase != Phase::Running || p.paused || !p.policy.allows(req) {
+                return Err(Failure::AccessDenied);
+            }
+            Ok(p.policy)
+        })
+    }
+    pub fn history(&self, request: &Request, result: &Result<Value, Failure>) {
+        let op = match request {
+            Request::List { .. } => "list",
+            Request::Search { .. } => "search",
+            Request::Read { .. } => "read",
+            _ => return,
+        };
+        let outcome = match result {
+            Ok(_) => "ok",
+            Err(Failure::AccessDenied | Failure::ReviewDenied | Failure::ReviewExpired) => "denied",
+            Err(Failure::Cancelled) => "cancelled",
+            Err(_) => "error",
+        };
+        self.with(|p| p.record(op, outcome))
+    }
+
+    #[cfg(test)]
+    pub fn test_command(&self, action: &str, policy: Option<Policy>) -> bool {
+        let revision = self.revision().to_string();
+        let mut payload = json!({"action":action,"revision":revision});
+        if let Some(policy) = policy {
+            payload["policy"] = json!(policy);
+        }
+        self.handle(serde_json::from_value(payload).unwrap())["accepted"] == true
+    }
+}
+#[cfg(test)]
+mod tests;

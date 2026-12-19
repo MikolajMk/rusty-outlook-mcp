@@ -1,6 +1,28 @@
 use super::*;
 use serde_json::json;
 
+#[test]
+#[ignore = "offline Chrome"]
+fn restricted_read_makes_immediate_release_explicit() {
+    let header = Header {
+        id: None,
+        sender: Some("Fictional".into()),
+        subject: Some("Weekly".into()),
+        date: None,
+    };
+    let mut w = Review::Open {
+        header: &header,
+        max_chars: 240,
+    }
+    .display(true, true)
+    .unwrap();
+    let details=w.evaluate("function(){return [document.querySelector('#info').textContent, document.querySelector('#allow').textContent,document.querySelector('#preview').textContent]}",Value::Null).unwrap();
+    assert!(details[0].as_str().unwrap().contains("od razu"));
+    assert_eq!(details[1], "Otwórz i udostępnij raz");
+    assert!(details[2].as_str().unwrap().contains("Weekly"));
+    assert!(details[2].as_str().unwrap().contains("240"));
+}
+
 fn click(window: &mut Browser, id: &str) {
     // All pointer events in these tests target headless about:blank fixtures.
     let point = window
@@ -35,7 +57,7 @@ fn preview_is_inert_and_only_one_decision_can_be_consumed() {
         query: injection,
         limit: 3,
     }
-    .display(true)
+    .display(true, false)
     .unwrap();
     let shown = w
         .evaluate(
@@ -75,7 +97,7 @@ fn review_fails_closed_on_expiration_cancellation_or_explicit_denial() {
         result: &payload,
         filter: None,
     }
-    .display(true)
+    .display(true, false)
     .unwrap();
     let shown = w
         .evaluate(
@@ -107,7 +129,7 @@ fn full_review_flow_shares_exactly_the_previewed_fixture() {
     let mut snapshot = None;
     let mut steps = vec![];
     let mut approve = |review: Review<'_>| {
-        let mut w = review.display(true)?;
+        let mut w = review.display(true, false)?;
         let text = w.evaluate(
             "function(){return document.getElementById('preview').innerText}",
             Value::Null,

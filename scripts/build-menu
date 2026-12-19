@@ -1,0 +1,16 @@
+#!/bin/sh
+# Build the app in target without installing or starting it.
+set -eu
+cd "$(dirname "$0")/.."
+export MACOSX_DEPLOYMENT_TARGET=14.0
+./cargo-local build --locked --release
+version=$(target/release/outlook-mcp --version | cut -d ' ' -f 2)
+app="target/Outlook MCP.app"
+mkdir -p "$app/Contents/MacOS"
+sed "s/VERSION/$version/g" macos/Info.plist > "$app/Contents/Info.plist"
+plutil -lint "$app/Contents/Info.plist"
+install -m 755 target/release/outlook-mcp "$app/Contents/MacOS/outlook-mcp"
+swiftc -swift-version 6 -warnings-as-errors -O -parse-as-library macos/*.swift -o "$app/Contents/MacOS/OutlookMCPMenu"
+codesign --force --sign - --options runtime "$app/Contents/MacOS/outlook-mcp"
+codesign --force --sign - --options runtime "$app"
+codesign --verify --strict --deep "$app"

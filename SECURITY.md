@@ -8,7 +8,22 @@ A sender can put instructions in the subject, display name, message body or a se
 
 A full-access coding agent on the same Mac can modify its environment, operate the UI or use another tool. This server cannot confine such an agent or prevent onward disclosure of already released data. The client, model provider, OS, browser and owner are trusted. A local click is evidence of browser input, not proof of a person's identity. Use only accounts whose policies allow mailbox automation and disclosure to the selected client and model.
 
-## Operation boundaries
+## Menu permissions
+
+The bundled `stdio --menu` server starts closed. An agent may request a session. Only the owner can start it in the native macOS panel. Each stdio process has its own policy, temporary profile and private control socket. Starting a new client does not inherit another client's grant. No MCP tool can start a menu session on its own, switch modes, confirm a review, extend full access or resume a paused session.
+
+| Menu policy | What is released without further approval |
+| --- | --- |
+| Headers | Only the rendered header list and local filters. No search submission or body access. |
+| Restricted (default) | Rendered headers. The owner approves each search query before submission and each message by header and limit before opening. These approvals also release the corresponding filtered results immediately. |
+| Strict | Status only. The table below describes the separate approval steps. Use this mode to check the actual body before disclosure. |
+| Full read | Lists, search queries and filtered reads for up to ten minutes, within the same request and session limits. Requires a separate native confirmation in an active session. The agent can search across the mailbox and may reveal sensitive data to Microsoft through queries. |
+
+Switching policy, pausing, closing or losing the menu invalidates outstanding grants for queued and in-flight requests. Requests carry a policy revision, checked before dispatch, around reviews and before returning data. Pausing or timing out full read reverts to restricted. The menu cannot recall released data or undo operations already submitted to Outlook. Ending a session discards the dedicated browser profile. It does not revoke Microsoft sessions on other devices.
+
+The control directory `~/.rusty-outlook-mcp` must belong to the account, have private permissions and be a real directory. Both endpoints check the peer UID and kernel-reported executable path against the bundled sibling. Only control actions, status and at most eight in-memory event summaries pass through that socket. Mail, search strings and handles stay out of the panel and event history. Decisions use a fresh revision to reject stale controls. The app polls each server and a 15-second missed heartbeat closes active access. A user who can replace the app or automate the desktop remains outside this boundary. The local build has an ad hoc signature and no third-party notarization.
+
+## Strict mode operation boundaries
 
 | Operation | Enforced by the server | Remaining exposure |
 | --- | --- | --- |
@@ -18,9 +33,9 @@ A full-access coding agent on the same Mac can modify its environment, operate t
 | Read | Check the temporary ID, preview the selected header and limit, confirm opening, recheck the row at dispatch, require one recognizable reading pane and review the filtered text before release. | Opening can mark mail as read or load remote content. Refusing disclosure cannot undo those effects. A web UI cannot guarantee mailbox identity or exact message matching. |
 | Close | Signal revocation to the worker even when its queue is full. Stop pending approval and discard the profile. | Revocation cannot recall a response or undo an operation already dispatched. |
 
-The interactive launch mode starts without a mail grant. The initial local page chooses a ceiling for one browser session. The headers-only launch flag skips that initial choice. Neither mode skips a mail disclosure review. There is no tool or parameter for approving a request, extending a deadline, reading attachments, executing script, following an arbitrary URL, sending, deleting or exporting mail. The only approval-free data path is a separate offline demo with four embedded fictional messages.
+The standalone `--ask-access` launch mode uses an initial local page to choose a ceiling for one browser session. The `--allow-headers` launch flag skips that initial choice. Both retain disclosure reviews and operate independently of the menu. There is no tool or parameter for approving a request, extending a deadline, reading attachments, executing script, following an arbitrary URL, sending or deleting mail. The offline demo runs only on embedded fictional messages.
 
-Each decision gets a fresh blank Chrome window in a separate temporary profile with offline emulation, disabled DNS resolution and a restrictive Content Security Policy. The review renders values with textContent, never as HTML. Only trusted click events in the isolated world record a decision. A synthetic DOM click or page script cannot authorize a request. The worker consumes the decision once against the same immutable request or in-memory result. It never fetches new mail after approving a preview to replace that preview. The review shows mail fields, filters and truncation information. The protocol also returns opaque handles and status flags.
+Each per-operation review uses a fresh blank Chrome window in a separate temporary profile with offline emulation, disabled DNS resolution and a restrictive Content Security Policy. The review renders values with textContent, never as HTML. Only trusted click events in the isolated world record a decision. A synthetic DOM click or page script cannot authorize a request. The worker consumes the decision once against the same immutable request or in-memory result. It never fetches new mail after approving a preview to replace that preview. The review shows mail fields, filters and truncation information. The protocol also returns opaque handles and status flags.
 
 Review expires after 20 seconds for opening or searching and 45 seconds for releasing data. Missing, cancelled, expired or unrecognized decisions fail closed. Refusal or expiry adds a 30-second cooldown. Attempts are limited to six per rolling minute and 30 per live session. Sessions expire after five minutes waiting for the initial grant, 15 minutes without a successful data operation or 30 minutes from opening, whichever applies first. These are per-process controls. They do not prevent repeated launches by software that controls the host.
 

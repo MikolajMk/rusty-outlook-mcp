@@ -123,7 +123,9 @@ impl Failure {
         match self {
             Self::Closed => "Use outlook_open to begin a new session.",
             Self::BrowserUnavailable => "Check that Google Chrome is installed in /Applications.",
-            Self::ApprovalRequired => "Choose access in the local browser window.",
+            Self::ApprovalRequired => {
+                "The owner must start a session in the local menu or access window."
+            }
             Self::ReviewDenied => {
                 "No permission for this request. Do not retry. A message may already have been opened or a search submitted."
             }
@@ -179,6 +181,7 @@ impl Browser {
         let mut b = Self::blank(headless || mode == Mode::Demo, mode == Mode::Demo)
             .map_err(|_| Failure::BrowserUnavailable)?;
         match mode {
+            Mode::Menu => return Err(Failure::AccessDenied),
             Mode::Ask => b.prepare_access()?,
             Mode::Demo => {
                 b.set_document(DEMO)?;
