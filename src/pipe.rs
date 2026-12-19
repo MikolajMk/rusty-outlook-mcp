@@ -1,0 +1,246 @@
+//! Private, bounded Chrome DevTools pipe. No listening socket or existing browser profile.
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use serde_json::{Value, json};
+use std::io::{self, BufRead, BufReader, Write};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::{net::UnixStream, process::CommandExt};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
+
+const MAX_FRAME: usize = 512 * 1024;
+const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
+
+pub(super) struct Chrome {
+    child: Child,
+    _profile: tempfile::TempDir,
+    rx: BufReader<UnixStream>,
+    tx: UnixStream,
+    id: u64,
+    session: String,
+}
+
+impl Chrome {
+    pub fn open(headless: bool, offline: bool) -> io::Result<Self> {
+        let profile = tempfile::Builder::new()
+            .prefix("outlook-probe-")
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
+        let (tx, input) = UnixStream::pair()?;
+        let (rx, output) = UnixStream::pair()?;
+        // Chrome's inherited pipe uses fds 3 and 4. Move our source fds above both.
+        let input = rustix::io::fcntl_dupfd_cloexec(input, 5)?;
+        let output = rustix::io::fcntl_dupfd_cloexec(output, 5)?;
+        tx.set_write_timeout(Some(Duration::from_secs(5)))?;
+        let mut cmd = Command::new(CHROME);
+        // Never forward MCP host credentials, API keys or shell overrides to Chrome.
+        cmd.env_clear();
+        for name in [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "LC_ALL",
+            "__CF_USER_TEXT_ENCODING",
+        ] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        cmd.env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+        if offline {
+            cmd.args([
+                "--host-resolver-rules=MAP * ~NOTFOUND",
+                "--disable-background-networking",
+                "--disable-component-update",
+            ]);
+        }
+        cmd.arg(format!("--user-data-dir={}", profile.path().display()))
+            .args([
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-sync",
+                "--disable-breakpad",
+                "--disable-crash-reporter",
+                "--disable-session-crashed-bubble",
+                "--disable-notifications",
+                "--disable-extensions",
+                "--remote-debugging-pipe",
+                "--incognito",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        if headless {
+            cmd.arg("--headless=new");
+        }
+        cmd.arg("about:blank");
+        // SAFETY: the child performs only async-signal-safe dup2 before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if libc::dup2(input.as_raw_fd(), 3) < 0 || libc::dup2(output.as_raw_fd(), 4) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = cmd.spawn()?;
+        drop(cmd); // Release the parent copies of Chrome’s pipe ends.
+        let mut browser = Self {
+            child,
+            _profile: profile,
+            rx: BufReader::new(rx),
+            tx,
+            id: 0,
+            session: String::new(),
+        };
+        let deadline = Instant::now() + Duration::from_secs(12);
+        loop {
+            let targets = browser.call("Target.getTargets", json!({}))?;
+            if let Some(id) = targets["targetInfos"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| t["type"] == "page" && t["url"] == "about:blank")
+                .and_then(|t| t["targetId"].as_str())
+            {
+                let attached = browser.call(
+                    "Target.attachToTarget",
+                    json!({"targetId":id,"flatten":true}),
+                )?;
+                browser.session = attached["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| io::Error::other("No Chrome session"))?
+                    .to_owned();
+                return Ok(browser);
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::other("No startup tab"));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    pub(super) fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
+        self.id += 1;
+        let mut command = json!({"id":self.id,"method":method,"params":params});
+        if !self.session.is_empty() && !method.starts_with("Browser.") {
+            command["sessionId"] = json!(self.session);
+        }
+        let mut message = serde_json::to_vec(&command)?;
+        message.push(0);
+        self.tx.write_all(&message)?;
+        let deadline = Instant::now() + COMMAND_TIMEOUT;
+        loop {
+            let mut reply = frame(&mut self.rx, deadline)?;
+            if reply["id"] != self.id {
+                continue;
+            }
+            if reply.get("error").is_some() {
+                return Err(io::Error::other(format!("Chrome rejected {method}")));
+            }
+            return Ok(reply["result"].take());
+        }
+    }
+
+    pub fn exited(&mut self) -> bool {
+        !matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl Drop for Chrome {
+    fn drop(&mut self) {
+        if !self.exited() {
+            let _ = self
+                .tx
+                .write_all(b"{\"id\":0,\"method\":\"Browser.close\"}\0");
+            for _ in 0..40 {
+                if self.exited() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+// Check the absolute deadline even if a peer keeps sending small partial frames.
+fn frame(rx: &mut BufReader<UnixStream>, deadline: Instant) -> io::Result<Value> {
+    let mut data = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        // On Darwin, setsockopt after peer shutdown can return EINVAL even
+        // while unread bytes are queued. Poll only when the buffer is empty.
+        if rx.buffer().is_empty() {
+            let mut fds = [PollFd::new(rx.get_ref(), PollFlags::IN)];
+            let timeout = Timespec::try_from(remaining).map_err(|_| io::ErrorKind::InvalidInput)?;
+            match poll(&mut fds, Some(&timeout)) {
+                Ok(0) => return Err(io::ErrorKind::TimedOut.into()),
+                Ok(_) => {}
+                Err(rustix::io::Errno::INTR) => continue,
+                Err(err) => return Err(err.into()),
+            }
+        }
+        let chunk = rx.fill_buf()?;
+        if chunk.is_empty() {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let end = chunk.iter().position(|b| *b == 0);
+        let len = end.unwrap_or(chunk.len());
+        if data.len() + len > MAX_FRAME {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        data.extend_from_slice(&chunk[..len]);
+        rx.consume(len + usize::from(end.is_some()));
+        if end.is_some() {
+            return serde_json::from_slice(&data).map_err(|_| io::ErrorKind::InvalidData.into());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn framing_preserves_next_message_and_detects_eof() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        writer.write_all(b"{}\0[1]\0truncated").unwrap();
+        drop(writer);
+        let mut reader = BufReader::with_capacity(2, reader);
+        let deadline = Instant::now() + Duration::from_secs(1);
+        assert_eq!(frame(&mut reader, deadline).unwrap(), json!({}));
+        assert_eq!(frame(&mut reader, deadline).unwrap(), json!([1]));
+        assert_eq!(
+            frame(&mut reader, deadline).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+    #[test]
+    fn oversized_frame_and_expired_deadline_fail_closed() {
+        let (reader, mut writer) = UnixStream::pair().unwrap();
+        let task = std::thread::spawn(move || {
+            let _ = writer.write_all(&vec![b'a'; MAX_FRAME + 1]);
+        });
+        let mut reader = BufReader::new(reader);
+        assert_eq!(
+            frame(&mut reader, Instant::now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            frame(&mut reader, Instant::now() + Duration::from_secs(2))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        drop(reader);
+        task.join().unwrap();
+    }
+}

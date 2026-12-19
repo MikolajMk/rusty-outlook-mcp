@@ -1,0 +1,17 @@
+#!/bin/sh
+# Run only tests that use synthetic data. Never run probe, smoke or a live session.
+set -eu
+cd "$(dirname "$0")/.."
+runs=${1:-1}
+case "$runs" in
+  ''|*[!0-9]*|0*) echo "usage: scripts/check [positive repeat count]" >&2; exit 2 ;;
+esac
+./cargo-local fmt --check
+./cargo-local clippy --locked --all-targets -- -D warnings
+./cargo-local build --locked --release
+i=1
+while [ "$i" -le "$runs" ]; do
+  echo "Offline test pass $i of $runs"
+  ./cargo-local test --locked --release -- --include-ignored --test-threads=2
+  i=$((i + 1))
+done

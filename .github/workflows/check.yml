@@ -1,0 +1,39 @@
+name: Outlook MCP checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: outlook-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Rust and offline Chrome
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: scripts/check 2
+        env:
+          RUSTUP_TOOLCHAIN: stable
+
+  rustsec:
+    name: RustSec dependency audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo install cargo-audit --version 0.23.0 --locked --no-default-features
+      - run: cargo audit --deny warnings

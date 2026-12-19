@@ -1,29 +1,58 @@
+#![deny(unsafe_op_in_unsafe_fn)]
 mod browser;
 mod mcp;
+mod pipe;
+mod policy;
+mod session;
+
 use browser::{Browser, State};
+use policy::Mode;
 use std::io;
 use std::time::{Duration, Instant};
 
+const HELP: &str = "rusty-outlook-mcp
+  stdio                   status-only MCP server
+  stdio --ask-access      choose access locally for each new session
+  stdio --allow-headers   allow listing and searching headers
+  stdio --demo            isolated headless Chrome with fictional mail
+  probe                   interactively check Outlook Web for up to 10 minutes
+  smoke                   verify reachability of Microsoft sign-in
+  demo                    check the offline fixture and exit";
+
 fn main() -> io::Result<()> {
-    match std::env::args().skip(1).collect::<Vec<_>>().as_slice() {
-        [cmd] if cmd == "stdio" => mcp::serve(false),
-        [cmd, flag] if cmd == "stdio" && flag == "--allow-headers" => mcp::serve(true),
-        [cmd] if cmd == "smoke" => probe(true),
-        [cmd] if cmd == "probe" => probe(false),
-        _ => Err(io::Error::other(
-            "Usage: outlook-mcp probe | smoke | stdio [--allow-headers]",
-        )),
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    match args
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .as_slice()
+    {
+        ["stdio"] => mcp::serve(Mode::Status),
+        ["stdio", "--ask-access"] => mcp::serve(Mode::Ask),
+        ["stdio", "--allow-headers"] => mcp::serve(Mode::Headers),
+        ["stdio", "--demo"] => mcp::serve(Mode::Demo),
+        ["probe"] => probe(false, false),
+        ["smoke"] => probe(true, false),
+        ["demo"] => probe(true, true),
+        ["--version"] => {
+            println!("outlook-mcp {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        ["--help"] | ["-h"] => {
+            println!("{HELP}");
+            Ok(())
+        }
+        _ => Err(io::Error::other(HELP)),
     }
 }
 
-fn probe(headless: bool) -> io::Result<()> {
-    let mut browser = Browser::start(headless)?;
-    let start = Instant::now();
+fn probe(headless: bool, demo: bool) -> io::Result<()> {
+    let mode = if demo { Mode::Demo } else { Mode::Status };
+    let mut browser = Browser::start(mode, headless).map_err(|e| io::Error::other(e.detail()))?;
+    let deadline = Instant::now() + Duration::from_secs(if headless { 30 } else { 600 });
     let mut last = None;
     let mut errors = 0;
-    while start.elapsed() < Duration::from_secs(if headless { 30 } else { 600 })
-        && !browser.exited()
-    {
+    while Instant::now() < deadline && !browser.exited() {
         let status = match browser.status() {
             Ok(s) => {
                 errors = 0;
@@ -34,18 +63,18 @@ fn probe(headless: bool) -> io::Result<()> {
                 std::thread::sleep(Duration::from_millis(500));
                 continue;
             }
-            Err(e) => return Err(e),
+            Err(e) => return Err(io::Error::other(e.detail())),
         };
         if Some(&status) != last.as_ref() {
             println!("{}", serde_json::to_string(&status)?);
         }
         if status.state == State::MailList
-            && last.as_ref() == Some(&status)
+            && (demo || last.as_ref() == Some(&status))
             && status.rendered_rows > 0
         {
             return Ok(());
         }
-        if headless && status.state == State::SignIn {
+        if headless && !demo && status.state == State::SignIn {
             return Ok(());
         }
         last = Some(status);

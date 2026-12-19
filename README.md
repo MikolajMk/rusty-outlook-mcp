@@ -1,66 +1,93 @@
 # rusty-outlook-mcp
 
-Lokalny prototyp w Rust. Sprawdza w Chrome, czy po zalogowaniu do Outlooka widać listę wiadomości, wyszukiwarkę i foldery. Używa interfejsu strony i standardowego logowania Microsoftu. Nie wymaga rejestracji aplikacji w Microsoft Entra. Obowiązują zasady organizacji dotyczące automatyzacji i przetwarzania danych.
+Lokalny serwer MCP dla Outlooka w przeglądarce na macOS. W osobnym oknie Chrome można sprawdzić stan skrzynki, pobrać nagłówki, wyszukać wiadomości i odczytać tekst z panelu podglądu. Serwer korzysta z interfejsu Outlook Web. To niezależny projekt, bez wsparcia Microsoftu.
 
-## Pierwsze uruchomienie na macOS
+**Otwieranie wiadomości może oznaczyć ją jako przeczytaną.** Serwer nie wysyła poczty, nie usuwa wiadomości i nie pobiera załączników. Używaj go tylko tam, gdzie organizacja zezwala na automatyzację i przekazanie danych do klienta MCP oraz modelu.
 
-Potrzebujesz Google Chrome w katalogu `/Applications` oraz stabilnego Rusta z Cargo i obsługą edycji 2024.
+## Uruchomienie bez konta
+
+Potrzebujesz stabilnego Rusta z Cargo i Google Chrome w katalogu `/Applications`. Testy wykonano na Macu z Apple Silicon.
 
 ```sh
 git clone https://github.com/MikolajMk/rusty-outlook-mcp.git
 cd rusty-outlook-mcp
 ./cargo-local build --release --locked
-./target/release/outlook-mcp probe
+./target/release/outlook-mcp demo
 ```
 
-Zaloguj się w nowym oknie Chrome i otwórz folder zawierający wiadomości. W trybie `probe` program zakończy się po dwóch zgodnych pomiarach z przynajmniej jednym wierszem lub po 10 minutach. Zamknięcie okna przerywa test. Pole `rendered_rows` podaje liczbę wierszy wyrenderowanych przez Outlooka. Wątek może obejmować kilka maili.
+Wynik powinien zawierać `"state":"mail_list"` i `"rendered_rows":4`. Polecenie `demo` uruchamia w tle osobny proces Chrome z czterema fikcyjnymi wiadomościami i kończy pracę. Nie otwiera strony logowania.
 
-| Wynik | Znaczenie |
-|---|---|
-| `sign_in` | Widać stronę logowania Microsoftu. |
-| `outside_outlook` | Karta jest poza obsługiwanymi domenami, np. na stronie firmowego logowania. |
-| `outside_mail` | Otwarta jest inna ścieżka Outlooka, np. kalendarz. |
-| `unconfirmed` | Interfejs jeszcze się ładuje lub nie rozpoznano listy i elementów nawigacji. |
-| `mail_list` | Wykryto listę oraz foldery lub wyszukiwarkę. Pusty folder może mieć zero wierszy. |
-| `network_error` | Chrome wyświetlił stronę błędu połączenia. |
+## Połączenie z klientem MCP
 
-Polecenie `./target/release/outlook-mcp smoke` wykonuje krótki test bez widocznego okna. Do sukcesu wystarczy ekran logowania.
-
-## Serwer MCP
-
-Klient MCP uruchamia plik `target/release/outlook-mcp` z argumentem `stdio`. Użyj bezwzględnej ścieżki do pliku. Jeden proces obsługuje jedną tymczasową sesję. Serwer obsługuje uzgadnianie wersji przez `initialize` do wersji `2025-11-25`.
-
-W klientach korzystających z konfiguracji `mcpServers` zastąp przykładową ścieżkę wynikiem polecenia `realpath target/release/outlook-mcp`.
+Dla klientów obsługujących `mcpServers` użyj poniższej konfiguracji i zastąp ścieżkę wynikiem `realpath target/release/outlook-mcp`. Jeśli masz już inne serwery, dodaj tylko wpis `outlook`.
 
 ```json
 {
   "mcpServers": {
     "outlook": {
       "command": "/path/to/rusty-outlook-mcp/target/release/outlook-mcp",
-      "args": ["stdio"]
+      "args": ["stdio", "--ask-access"]
     }
   }
 }
 ```
 
-- `outlook_open` otwiera okno do ręcznego logowania. Kolejne wywołanie sprawdza istniejące okno.
-- `outlook_status` zwraca stan okna i liczbę wierszy bez danych z wiadomości.
-- `outlook_close` zamyka tę instancję Chrome i usuwa profil testowy.
+Po połączeniu klienta wywołaj `outlook_open`. W trybie `--ask-access` najpierw zobaczysz lokalną stronę wyboru dostępu. Dopiero po wyborze przeglądarka przejdzie do Outlooka. Zaloguj się w oknie Microsoftu i wykonaj MFA. Nie przekazuj hasła, kodu ani danych sesji asystentowi.
 
-Opcjonalny argument `stdio --allow-headers` udostępnia też `outlook_list_visible`. Narzędzie przekazuje klientowi MCP nadawców i tematy maksymalnie 10 wyrenderowanych wierszy z aktualnego widoku. Włączaj je tylko wtedy, gdy chcesz przekazać te dane klientowi i modelowi. Nagłówki są niezaufanym tekstem. Ten tryb przetestowano na fikcyjnych danych. Nazwy klas Outlooka mogą się zmieniać i część pól może być błędna lub pusta. Serwer nie ma narzędzi do otwierania, wysyłania ani usuwania wiadomości.
+| Argumenty serwera | Dostęp |
+| --- | --- |
+| `stdio` | Otwieranie, zamykanie i status. Bez danych z wiadomości. |
+| `stdio --ask-access` | Wybór przy każdym otwarciu nowej sesji. Możesz zezwolić na sam status, nagłówki z wyszukiwaniem lub dodatkowo tekst. |
+| `stdio --allow-headers` | Stałe ustawienie procesu dla nagłówków i wyszukiwania. Pomija ekran wyboru, nadal wymaga logowania. |
+| `stdio --demo` | Pełny zestaw narzędzi na fikcyjnej skrzynce w tle. |
 
-## Prywatność i ograniczenia
+Każdy proces ma własne okno. Nie ma wspólnej sesji ani automatycznego logowania po restarcie. Wybór dostępu wygasa po 5 minutach oczekiwania. Otwarta sesja zamyka się po 15 minutach bez operacji na poczcie. Samo odpytywanie o status nie przedłuża dostępu.
 
-Chrome uruchamia się z osobnym profilem tymczasowym w trybie incognito. Serwer komunikuje się z nim przez prywatny kanał procesu bez otwierania portu TCP. Sprawdza interfejs poczty na domenach HTTPS `outlook.cloud.microsoft`, `outlook.office.com` i `outlook.office365.com`. Nie odczytuje pól logowania, magazynu przeglądarki ani plików cookie. Nie zapisuje sesji na następne uruchomienie. Po awaryjnym zakończeniu procesu w katalogu tymczasowym może pozostać folder `outlook-probe-*`. Korzystaj z okna tylko do testowania Outlooka.
+## Narzędzia
 
-## Testy
+| Narzędzie | Zachowanie |
+| --- | --- |
+| `outlook_status` | Pokazuje stan i uprawnienia. Nie uruchamia Chrome. Liczba wierszy dotyczy aktualnego widoku, a nie całej skrzynki. |
+| `outlook_open` | Otwiera osobne okno lub zwraca stan bieżącej sesji. |
+| `outlook_list_visible` | Zwraca maksymalnie 10 wyrenderowanych nagłówków. Opcjonalne `query` filtruje lokalnie po nadawcy lub temacie. |
+| `outlook_search` | Wpisuje `query` w wyszukiwarkę Outlooka i zmienia widok. Tekst zapytania trafia do Microsoftu. |
+| `outlook_read` | Przyjmuje `id` z ostatniej listy lub wyszukiwania. Zwraca tekst ostatniej widocznej wiadomości w panelu. Może zmienić status przeczytania. |
+| `outlook_close` | Zamyka sesję, usuwa profil tymczasowy i unieważnia identyfikatory. |
 
-Skrypt `cargo-local` korzysta z Cargo dostępnego w `PATH`, chyba że w katalogu `.toolchain` jest lokalna instalacja Rusta. Do kontroli formatowania i jakości kodu potrzebne są komponenty `rustfmt` i `clippy`.
+### Przykładowa sesja z `stdio --demo`
+
+1. Wywołaj `outlook_open` z `{}`, następnie `outlook_status`. Sprawdź `demo: true`.
+2. Wywołaj `outlook_search` z `{"query":"Friday","limit":3}`. Otrzymasz nagłówek „Weekly update”.
+3. Przekaż pole `id` tego wiersza do `outlook_read` razem z opcjonalnym `max_chars`.
+4. Zakończ sesję przez `outlook_close`.
+
+Zapytanie ma od 1 do 200 znaków, a `limit` od 1 do 10. Domyślna długość odczytu to 4000 znaków, maksymalna 12 000. Pole `truncated` informuje o skróceniu. Identyfikatory są tymczasowe. Nowa lista, wyszukiwanie lub otwarcie wiadomości unieważnia poprzedni zestaw. Identyfikator wygasa też po dwóch minutach. Gdy nie da się rozpoznać wiersza, jego `id` jest puste.
+
+## Ograniczenia i diagnostyka
+
+Serwer rozpoznaje wybrane polskie i angielskie elementy Outlooka. Microsoft może zmienić układ strony, a widok konwersacji może zawierać kilka wiadomości. Wyszukiwanie i odczyt sprawdzono na kontrolowanej stronie testowej. Ich działanie na danym koncie wymaga osobnego sprawdzenia.
+
+| Stan lub kod | Co zrobić |
+| --- | --- |
+| `closed` | Wywołaj `outlook_open`. |
+| `approval_required` | Wybierz dostęp w lokalnym oknie. |
+| `sign_in`, `outside_outlook` | Sprawdź okno logowania, możliwe jest firmowe przekierowanie. |
+| `outside_mail`, `unconfirmed`, `mail_not_ready` | Otwórz folder poczty i poczekaj na załadowanie listy. |
+| `access_denied` | Operacja wykracza poza wybraną zgodę. Tylko właściciel może wybrać nowy zakres po zamknięciu sesji. |
+| `stale_id` | Pobierz nową listę i sprawdź, czy zgadza się nadawca i temat. |
+| `search_unavailable`, `search_unconfirmed` | Sprawdź wynik ręcznie w oknie Outlooka i użyj `outlook_list_visible`. |
+| `reading_pane_unconfirmed` | Sprawdź panel odczytu. Nie zakładaj, że wiadomość pozostała nieprzeczytana. |
+
+Osobne polecenia diagnostyczne `smoke` i `probe` łączą się z Microsoftem. Pierwsze sprawdza ekran logowania. Drugie czeka do 10 minut na ręczne logowanie i dwa zgodne pomiary widoku z przynajmniej jednym wierszem. Żadne z tych poleceń nie jest wywoływane przez zestaw testów.
+
+## Testy i bezpieczeństwo
 
 ```sh
-./cargo-local fmt --check
-./cargo-local clippy --all-targets -- -D warnings
-./cargo-local test --release --locked -- --include-ignored
+scripts/check       # formatowanie, Clippy, kompilacja i testy z Chrome
+scripts/check 5     # pięć pełnych przebiegów
+cargo audit --deny warnings
 ```
 
-Ostatnie polecenie wykonuje również test na fikcyjnym widoku skrzynki w Chrome i test pełnej komunikacji przez stdio do ekranu logowania. Nie wymaga podawania danych konta.
+Skrypt wymaga komponentów `rustfmt` i `clippy`. Skorzysta z lokalnej instalacji w `.toolchain` lub z Cargo w `PATH`. Audyt wymaga `cargo-audit`. GitHub Actions sprawdza zależności i uruchamia testy bez logowania. Szczegóły dotyczące danych i uprawnień zawiera [SECURITY.md](SECURITY.md).
+
+Projekt czerpie wzorce lokalnych uprawnień, demo oraz testów klienta z [rusty-teams-mcp](https://github.com/kijewskimateusz/rusty-teams-mcp/tree/main/crates/teams-mcp).

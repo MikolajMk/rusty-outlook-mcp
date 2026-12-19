@@ -1,15 +1,28 @@
+//! Only fixed operations cross the browser boundary. Never return page URLs,
+//! unexpected fields, exception descriptions or Chrome identifiers to a client.
+use crate::pipe::Chrome;
+use crate::policy::{Access, Mode, Request, valid_id};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
-use std::os::unix::{net::UnixStream, process::CommandExt};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::io;
+use uuid::Uuid;
 
-const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const CHECK: &str = include_str!("check.js");
 const START: &str = "https://outlook.cloud.microsoft/mail/";
+const INSPECT: &str = include_str!("check.js");
+const DEMO: &str = include_str!("demo.html");
+const ACCESS: &str = include_str!("access.html");
+const SETUP: &str = r#"function() {
+  if (location.href !== 'about:blank') return false;
+  globalThis.choice = 'waiting';
+  for (const id of ['status','headers','read','cancel']) {
+    document.getElementById(id).addEventListener('click', event => {
+      if (event.isTrusted && globalThis.choice === 'waiting') globalThis.choice = id;
+    });
+  }
+  return true;
+}"#;
+const CHOICE: &str =
+    "function() { return location.href === 'about:blank' && globalThis.choice || 'cancel'; }";
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -21,7 +34,6 @@ pub enum State {
     MailList,
     Unconfirmed,
 }
-
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
@@ -38,253 +50,233 @@ pub struct Status {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Headers {
-    pub headers: Vec<Header>,
+struct Headers {
+    headers: Vec<Header>,
+    more_rendered: bool,
 }
-
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub struct Header {
-    pub sender: Option<String>,
-    pub subject: Option<String>,
+struct Header {
+    id: Option<String>,
+    sender: Option<String>,
+    subject: Option<String>,
+    date: Option<String>,
 }
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Body {
+    text: String,
+    truncated: bool,
+    opened: bool,
+    scope: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Closed,
+    BrowserUnavailable,
+    TabChanged,
+    InvalidResponse,
+    AccessDenied,
+    ApprovalRequired,
+    SignIn,
+    NetworkError,
+    OutsideOutlook,
+    OutsideMail,
+    MailNotReady,
+    StaleId,
+    SearchUnavailable,
+    SearchUnconfirmed,
+    ReadingPaneUnconfirmed,
+    Busy,
+    Cancelled,
+}
+impl Failure {
+    pub fn detail(self) -> &'static str {
+        match self {
+            Self::Closed => "Use outlook_open to begin a new session.",
+            Self::BrowserUnavailable => "Check that Google Chrome is installed in /Applications.",
+            Self::ApprovalRequired => "Choose access in the local browser window.",
+            Self::AccessDenied => "This session does not allow that operation.",
+            Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
+            Self::OutsideOutlook | Self::OutsideMail | Self::MailNotReady => {
+                "Go to Outlook Mail in the dedicated window and check outlook_status."
+            }
+            Self::StaleId => "List the current view again and use an ID from that snapshot.",
+            Self::SearchUnavailable | Self::SearchUnconfirmed => {
+                "Search not verified. Search manually in Outlook, then list the visible results."
+            }
+            Self::ReadingPaneUnconfirmed => {
+                "The reading pane could not be matched. The mail may have been marked as read."
+            }
+            Self::NetworkError => "Check the network and the Outlook window.",
+            Self::Busy => "Wait for the current operation to finish.",
+            Self::Cancelled => "The request was cancelled.",
+            Self::TabChanged | Self::InvalidResponse => {
+                "Check outlook_status. Reopen the session if the tab was closed."
+            }
+        }
+    }
+}
+type Result<T> = std::result::Result<T, Failure>;
 
 pub struct Browser {
-    child: Child,
-    _profile: tempfile::TempDir,
-    rx: BufReader<UnixStream>,
-    tx: UnixStream,
-    id: u64,
-    session: String,
+    chrome: Chrome,
+    frame: String,
+    demo: bool,
 }
-
-// Chrome takes commands on fd 3 and replies on fd 4. Move both source fds
-// out of that range before fork, including when started by a GUI MCP host.
-fn above_four(socket: &UnixStream) -> io::Result<OwnedFd> {
-    // SAFETY: fcntl duplicates a live fd and returns a new owned fd on success.
-    let fd = unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 5) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 impl Browser {
-    fn open(headless: bool) -> io::Result<Self> {
-        let profile = tempfile::Builder::new()
-            .prefix("outlook-probe-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
-        let (tx, input) = UnixStream::pair()?;
-        let (rx, output) = UnixStream::pair()?;
-        let input = above_four(&input)?;
-        let output = above_four(&output)?;
-        tx.set_write_timeout(Some(Duration::from_secs(5)))?;
-        let mut cmd = Command::new(CHROME);
-        cmd.arg(format!("--user-data-dir={}", profile.path().display()))
-            .args([
-                "--no-first-run",
-                "--no-default-browser-check",
-                "--disable-sync",
-                "--disable-extensions",
-                "--remote-debugging-pipe",
-                "--incognito",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if headless {
-            cmd.arg("--headless=new");
+    fn blank(headless: bool, offline: bool) -> io::Result<Self> {
+        let mut chrome = Chrome::open(headless, offline)?;
+        // Read a frame ID only on our empty startup tab, before any navigation.
+        let tree = chrome.call("Page.getFrameTree", json!({}))?;
+        let frame = tree["frameTree"]["frame"]["id"]
+            .as_str()
+            .ok_or_else(|| io::Error::other("Missing initial frame"))?
+            .to_owned();
+        Ok(Self {
+            chrome,
+            frame,
+            demo: false,
+        })
+    }
+
+    pub fn start(mode: Mode, headless: bool) -> Result<Self> {
+        let mut b = Self::blank(headless || mode == Mode::Demo, mode == Mode::Demo)
+            .map_err(|_| Failure::BrowserUnavailable)?;
+        match mode {
+            Mode::Ask => b.prepare_access()?,
+            Mode::Demo => {
+                b.set_document(DEMO)?;
+                b.demo = true;
+            }
+            _ => b.navigate()?,
         }
-        cmd.arg("about:blank");
-        // SAFETY: the child performs only async-signal-safe dup2 before exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::dup2(input.as_raw_fd(), 3) < 0 || libc::dup2(output.as_raw_fd(), 4) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+        Ok(b)
+    }
+    fn set_document(&mut self, html: &'static str) -> Result<()> {
+        self.chrome
+            .call(
+                "Page.setDocumentContent",
+                json!({"frameId":self.frame,"html":html}),
+            )
+            .map_err(|_| Failure::TabChanged)?;
+        Ok(())
+    }
+    fn prepare_access(&mut self) -> Result<()> {
+        self.set_document(ACCESS)?;
+        if self.evaluate(SETUP, Value::Null)? != true {
+            return Err(Failure::InvalidResponse);
         }
-        let mut browser = Self {
-            child: cmd.spawn()?,
-            _profile: profile,
-            rx: BufReader::new(rx),
-            tx,
-            id: 0,
-            session: String::new(),
-        };
-        let deadline = Instant::now() + Duration::from_secs(12);
-        loop {
-            let targets = browser.call("Target.getTargets", json!({}))?;
-            if let Some(id) = targets["targetInfos"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|t| t["type"] == "page" && t["url"] == "about:blank")
-                .and_then(|t| t["targetId"].as_str())
-            {
-                let attached = browser.call(
-                    "Target.attachToTarget",
-                    json!({"targetId":id,"flatten":true}),
+        Ok(())
+    }
+    pub fn choice(&mut self) -> Result<Option<Access>> {
+        match self.evaluate(CHOICE, Value::Null)?.as_str() {
+            Some("waiting") => Ok(None),
+            Some("status") => Ok(Some(Access::Status)),
+            Some("headers") => Ok(Some(Access::Headers)),
+            Some("read") => Ok(Some(Access::Read)),
+            _ => Err(Failure::Cancelled),
+        }
+    }
+    pub fn navigate(&mut self) -> Result<()> {
+        if self.demo {
+            return Err(Failure::AccessDenied);
+        }
+        let nav = self
+            .chrome
+            .call("Page.navigate", json!({"url":START}))
+            .map_err(|_| Failure::NetworkError)?;
+        if nav.get("errorText").is_some() {
+            return Err(Failure::NetworkError);
+        }
+        Ok(())
+    }
+    fn evaluate(&mut self, function: &'static str, request: Value) -> Result<Value> {
+        let world = self
+            .chrome
+            .call(
+                "Page.createIsolatedWorld",
+                json!({"frameId":self.frame,"worldName":"outlook-mcp"}),
+            )
+            .map_err(|_| Failure::TabChanged)?;
+        let context = world["executionContextId"]
+            .as_u64()
+            .ok_or(Failure::TabChanged)?;
+        let mut result = self
+            .chrome
+            .call(
+                "Runtime.callFunctionOn",
+                json!({
+                    "functionDeclaration":function, "executionContextId":context,
+                    "arguments":[{"value":request},{"value":self.demo}],
+                    "returnByValue":true,"awaitPromise":true,"silent":true,
+                }),
+            )
+            .map_err(|_| Failure::TabChanged)?;
+        if result.get("exceptionDetails").is_some() {
+            return Err(Failure::TabChanged);
+        }
+        let value = result["result"]["value"].take();
+        if let Some(code) = value.get("code") {
+            return Err(serde_json::from_value(code.clone()).unwrap_or(Failure::InvalidResponse));
+        }
+        Ok(value)
+    }
+
+    pub fn status(&mut self) -> Result<Status> {
+        let raw = self.evaluate(INSPECT, json!({"action":"status"}))?;
+        serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)
+    }
+    pub fn data(&mut self, request: Request) -> Result<Value> {
+        match request {
+            Request::List { limit, query } => self.headers("list", limit, query),
+            Request::Search { limit, query } => self.headers("search", limit, Some(query)),
+            Request::Read { id, max_chars } => {
+                let raw = self.evaluate(
+                    INSPECT,
+                    json!({"action":"read","id":id,"max_chars":max_chars}),
                 )?;
-                browser.session = attached["sessionId"]
-                    .as_str()
-                    .ok_or_else(|| io::Error::other("No Chrome session"))?
-                    .to_owned();
-                return Ok(browser);
+                let body: Body =
+                    serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+                if body.scope != "last_visible_message"
+                    || body.text.chars().count() > usize::from(max_chars)
+                {
+                    return Err(Failure::InvalidResponse);
+                }
+                Ok(json!({"message":body,"untrusted_content":true}))
             }
-            if Instant::now() > deadline {
-                return Err(io::Error::other("No startup tab"));
-            }
-            std::thread::sleep(Duration::from_millis(100));
+            _ => Err(Failure::AccessDenied),
         }
     }
 
-    pub fn start(headless: bool) -> io::Result<Self> {
-        let mut browser = Self::open(headless)?;
-        let navigation = browser.call("Page.navigate", json!({"url":START}))?;
-        if navigation.get("errorText").is_some() {
-            return Err(io::Error::other("Outlook navigation failed"));
-        }
-        Ok(browser)
-    }
-
-    fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
-        self.id += 1;
-        let mut command = json!({"id":self.id,"method":method,"params":params});
-        if !self.session.is_empty() && !method.starts_with("Browser.") {
-            command["sessionId"] = json!(self.session);
-        }
-        let mut message = serde_json::to_vec(&command)?;
-        message.push(0);
-        self.tx.write_all(&message)?;
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            self.rx.get_ref().set_read_timeout(Some(remaining))?;
-            let mut data = Vec::new();
-            self.rx
-                .by_ref()
-                .take(1024 * 1024)
-                .read_until(0, &mut data)?;
-            if data.pop() != Some(0) {
-                return Err(io::Error::other("Chrome disconnected or frame too large"));
-            }
-            let mut reply: Value = serde_json::from_slice(&data)?;
-            if reply["id"] != self.id {
-                continue;
-            }
-            if reply.get("error").is_some() {
-                return Err(io::Error::other(format!("Chrome rejected {method}")));
-            }
-            return Ok(reply["result"].take());
-        }
-    }
-
-    pub fn status(&mut self) -> io::Result<Status> {
-        self.inspect(&format!("{CHECK}(false)"))
-    }
-    pub fn headers(&mut self) -> io::Result<Headers> {
-        let data: Headers = self.inspect(&format!("{CHECK}(true)"))?;
-        if data.headers.len() > 10
-            || data.headers.iter().any(|h| {
-                h.sender.as_ref().is_some_and(|s| s.chars().count() > 200)
-                    || h.subject.as_ref().is_some_and(|s| s.chars().count() > 250)
+    fn headers(&mut self, action: &str, limit: u8, query: Option<String>) -> Result<Value> {
+        let batch = Uuid::new_v4().simple().to_string();
+        let raw = self.evaluate(
+            INSPECT,
+            json!({"action":action,"limit":limit,"query":query,"batch":batch}),
+        )?;
+        let page: Headers = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+        if page.headers.len() > usize::from(limit)
+            || page.headers.iter().enumerate().any(|(i, h)| {
+                h.id.as_ref()
+                    .is_some_and(|id| !valid_id(id) || id != &format!("{batch}-{i}"))
+                    || h.sender.as_ref().is_some_and(|v| v.chars().count() > 200)
+                    || h.subject.as_ref().is_some_and(|v| v.chars().count() > 250)
+                    || h.date.as_ref().is_some_and(|v| v.chars().count() > 100)
             })
         {
-            return Err(io::Error::other("Invalid header response"));
+            return Err(Failure::InvalidResponse);
         }
-        Ok(data)
-    }
-
-    fn inspect<T: serde::de::DeserializeOwned>(&mut self, expression: &str) -> io::Result<T> {
-        let mut result = self.call(
-            "Runtime.evaluate",
-            json!({"expression":expression,"returnByValue":true,"silent":true}),
-        )?;
-        serde_json::from_value(result["result"]["value"].take())
-            .map_err(|_| io::Error::other("No valid status from the tab"))
+        Ok(
+            json!({"headers":page.headers,"more_rendered":page.more_rendered,"untrusted_content":true}),
+        )
     }
     pub fn exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
-    }
-}
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        if !self.exited() {
-            let _ = self
-                .tx
-                .write_all(b"{\"id\":0,\"method\":\"Browser.close\"}\0");
-            for _ in 0..40 {
-                if self.exited() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-        }
+        self.chrome.exited()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn rejects_unexpected_data() {
-        assert!(serde_json::from_value::<Status>(json!({"state":"sign_in","email":"a"})).is_err());
-        assert!(
-            serde_json::from_value::<Headers>(
-                json!({"headers":[{"subject":"a","body":"private"}]})
-            )
-            .is_err()
-        );
-    }
-
-    #[test]
-    #[ignore = "requires local Google Chrome on macOS"]
-    fn chrome_fixture() -> io::Result<()> {
-        let mut b = Browser::open(true)?;
-        assert_eq!(b.status()?.state, State::OutsideOutlook);
-        let fixture = r#"<input role="searchbox"><div role="listbox" aria-label="Lista wiadomości"><div role="option" data-convid="1"><span title="Ada">Ada</span><span class="TtcXM">Spotkanie</span><p>private preview</p></div><div role="option" data-convid="2">private body</div><div role="option" hidden data-convid="3">hidden</div></div>"#;
-        b.call(
-            "Runtime.evaluate",
-            json!({"expression":format!("document.body.innerHTML={};void 0",json!(fixture))}),
-        )?;
-        let simulate = |origin: &str, path: &str, headers: bool| {
-            format!(
-                "((location) => {CHECK}({headers}))({})",
-                json!({"origin":origin,"pathname":path})
-            )
-        };
-        let good = "https://outlook.cloud.microsoft";
-        let status: Status = b.inspect(&simulate(good, "/mail/inbox", false))?;
-        assert_eq!(status.state, State::MailList);
-        assert!(status.search && status.list);
-        assert_eq!(status.rendered_rows, 2);
-        let headers: Headers = b.inspect(&simulate(good, "/mail", true))?;
-        assert_eq!(
-            json!(headers),
-            json!({"headers":[{"sender":"Ada","subject":"Spotkanie"},{"sender":null,"subject":null}]})
-        );
-        for (host, path, expected) in [
-            (
-                "https://outlook.cloud.microsoft.example.org",
-                "/mail",
-                State::OutsideOutlook,
-            ),
-            ("https://login.microsoftonline.com", "/mail", State::SignIn),
-            (good, "/calendar", State::OutsideMail),
-            (good, "/mailbox", State::OutsideMail),
-        ] {
-            let state: Status = b.inspect(&simulate(host, path, true))?;
-            assert_eq!(state.state, expected);
-        }
-        Ok(())
-    }
-}
+mod tests;
