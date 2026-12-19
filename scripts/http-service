@@ -1,0 +1,61 @@
+#!/bin/sh
+# Install only in the current user's GUI domain. No authorization material is
+# placed in launchd properties, command arguments, or terminal output.
+set -eu
+umask 077
+app="$HOME/Applications/Outlook MCP.app"
+exe="$app/Contents/MacOS/outlook-mcp"
+label=com.github.mikolajmk.rusty-outlook-mcp.http
+domain="gui/$(id -u)"
+folder="$HOME/Library/LaunchAgents"
+plist="$folder/$label.plist"
+case "${1:-}" in
+  install)
+    codesign --verify --deep --strict "$app"
+    "$exe" http init
+    mkdir -p "$folder"
+    if [ -e "$plist" ] || [ -L "$plist" ]; then
+      echo "Launch agent already exists. Use start or restart." >&2
+      exit 1
+    fi
+    tmp=$(mktemp "$folder/.outlook-agent.XXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    plutil -create xml1 "$tmp"
+    plutil -insert Label -string "$label" "$tmp"
+    plutil -insert ProgramArguments -array "$tmp"
+    plutil -insert ProgramArguments.0 -string "$exe" "$tmp"
+    plutil -insert ProgramArguments.1 -string http "$tmp"
+    plutil -insert RunAtLoad -bool true "$tmp"
+    plutil -insert KeepAlive -dictionary "$tmp"
+    plutil -insert KeepAlive.SuccessfulExit -bool false "$tmp"
+    plutil -insert ThrottleInterval -integer 15 "$tmp"
+    plutil -insert LimitLoadToSessionType -string Aqua "$tmp"
+    plutil -lint "$tmp"
+    chmod 600 "$tmp"
+    mv "$tmp" "$plist"
+    launchctl bootstrap "$domain" "$plist"
+    ;;
+  start)
+    launchctl bootstrap "$domain" "$plist"
+    ;;
+  restart)
+    launchctl bootout "$domain/$label"
+    launchctl bootstrap "$domain" "$plist"
+    ;;
+  stop)
+    launchctl bootout "$domain/$label"
+    ;;
+  status)
+    launchctl print "$domain/$label" | awk '/^\t(state|pid|last exit code) = /{print}'
+    ;;
+  uninstall)
+    if launchctl print "$domain/$label" >/dev/null 2>&1; then
+      launchctl bootout "$domain/$label"
+    fi
+    rm -f "$plist"
+    ;;
+  *)
+    echo "Usage: scripts/http-service install|start|stop|restart|status|uninstall" >&2
+    exit 2
+    ;;
+esac

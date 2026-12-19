@@ -44,14 +44,20 @@ struct Panel: View {
                         Button {
                             model.follow(session.pid)
                         } label: {
-                            let title = "PID \(session.pid) · \(session.status)"
+                            let title = "\(session.clientLabel) · \(session.status)"
                             if peer.pid == session.pid { Label(title, systemImage: "checkmark") }
                             else { Text(title) }
                         }
                     }
                 } label: {
-                    Label("Klient MCP · PID \(String(peer.pid))", systemImage: "desktopcomputer")
+                    Label(peer.clientLabel, systemImage: peer.isShared ? "link" : "desktopcomputer")
                 }.disabled(model.busy)
+            }
+            if peer?.isShared == true {
+                Label("HTTP · Dostęp, pauza i zamknięcie sesji dotyczą wszystkich połączonych wątków.", systemImage: "person.2")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
             }
             Picker("Widok", selection: $model.history) {
                 Text("Dostęp").tag(false)
@@ -159,7 +165,7 @@ struct Panel: View {
                 }.controlSize(.large).disabled(model.busy)
             }
         } else {
-            Text("Uruchom klienta z opcją stdio --menu. W T3 otwórz nowy wątek z podłączonym Outlook MCP.")
+            Text("Czekam na lokalną usługę HTTP lub klienta uruchomionego z opcją stdio --menu.")
                 .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
     }

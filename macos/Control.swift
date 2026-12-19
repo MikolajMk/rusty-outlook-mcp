@@ -65,6 +65,10 @@ struct Snapshot: Decodable, Equatable, Identifiable {
     let revision, version: String
     let phase: Phase
     let policy: Policy
+    // Older stdio processes can remain alive until their host reconnects.
+    let shared: Bool?
+    var isShared: Bool { shared == true }
+    var clientLabel: String { isShared ? "Wspólna sesja HTTP" : "Lokalny proces · PID \(pid)" }
     let accepted, paused: Bool
     let remaining, fullRemaining: Int?
     let state, error: String?
@@ -110,7 +114,7 @@ actor Control {
         return names.compactMap { name -> Snapshot? in
             guard name.hasSuffix(".sock"), let pid = Int32(name.dropLast(5)), pid > 0 else { return nil }
             return request(pid, Command(action: .status))
-        }.sorted { $0.pid < $1.pid }
+        }.sorted { $0.isShared != $1.isShared ? $0.isShared : $0.pid < $1.pid }
     }
 
     private func trusted(_ fd: Int32, pid: Int32) -> Bool {

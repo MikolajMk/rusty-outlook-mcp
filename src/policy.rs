@@ -17,6 +17,7 @@ pub enum Mode {
     Headers,
     Ask,
     Menu,
+    Http,
     Demo,
 }
 
@@ -30,7 +31,7 @@ impl Mode {
         match self {
             Self::Status => Access::Status,
             Self::Headers => Access::Headers,
-            Self::Demo | Self::Ask | Self::Menu => Access::Read,
+            Self::Demo | Self::Ask | Self::Menu | Self::Http => Access::Read,
         }
     }
 }

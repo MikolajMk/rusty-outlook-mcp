@@ -43,8 +43,10 @@ final class MenuModel: ObservableObject {
         let stamp = generation
         let live = await control.scan()
         guard stamp == generation else { return }
+        let newShared = !peers.contains(where: \.isShared) && live.first?.isShared == true
+        let preferShared = newShared && current?.active != true
         if peers != live { peers = live }
-        if selected == nil {
+        if selected == nil || preferShared {
             selected = live.first?.pid
         } else if !live.contains(where: { $0.pid == selected }) {
             if let pid = live.first?.pid { follow(pid) }
@@ -90,7 +92,8 @@ final class MenuModel: ObservableObject {
             let alert = NSAlert()
             alert.alertStyle = .warning
             alert.messageText = "Włączyć pełny odczyt na 10 minut?"
-            alert.informativeText = "Agent może bez pytań wyszukiwać i czytać wiadomości, także z otwartej skrzynki współdzielonej. Tekst trafi do klienta AI. Zapytania trafią do Microsoftu. Outlook może oznaczyć wiadomości jako przeczytane. Po 10 minutach wróci tryb ograniczony."
+            let scope = peer.isShared ? "Zgoda obejmie wszystkie wątki i klientów z tokenem HTTP. " : ""
+            alert.informativeText = scope + "Agent może bez pytań wyszukiwać i czytać wiadomości, także z otwartej skrzynki współdzielonej. Tekst trafi do klienta AI. Zapytania trafią do Microsoftu. Outlook może oznaczyć wiadomości jako przeczytane. Po 10 minutach wróci tryb ograniczony."
             alert.addButton(withTitle: "Anuluj")
             alert.addButton(withTitle: "Włącz pełny odczyt")
             guard alert.runModal() == .alertSecondButtonReturn else { return }

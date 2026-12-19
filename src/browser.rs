@@ -181,7 +181,7 @@ impl Browser {
         let mut b = Self::blank(headless || mode == Mode::Demo, mode == Mode::Demo)
             .map_err(|_| Failure::BrowserUnavailable)?;
         match mode {
-            Mode::Menu => return Err(Failure::AccessDenied),
+            Mode::Menu | Mode::Http => return Err(Failure::AccessDenied),
             Mode::Ask => b.prepare_access()?,
             Mode::Demo => {
                 b.set_document(DEMO)?;

@@ -1,7 +1,7 @@
-//! Owner-only state for one stdio client. The menu sees operation metadata only.
+//! Owner-only state for one server process. HTTP clients share one controller.
 //! Every policy change invalidates work already queued or awaiting approval.
 mod transport;
-use crate::browser::{Failure, Review, State};
+use crate::browser::{Failure, Review, Status};
 use crate::policy::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub use transport::Listener;
+pub(crate) use transport::private_dir;
 use uuid::Uuid;
 
 const FULL: Duration = Duration::from_secs(600);
@@ -69,7 +70,7 @@ struct Panel {
     phase: Phase,
     policy: Policy,
     paused: bool,
-    state: Option<State>,
+    status: Option<Status>,
     last_ping: SystemTime,
     full_until: Option<SystemTime>,
     requested_until: Option<Instant>,
@@ -84,7 +85,7 @@ impl Default for Panel {
             phase: Phase::Closed,
             policy: Policy::default(),
             paused: false,
-            state: None,
+            status: None,
             last_ping: UNIX_EPOCH,
             full_until: None,
             requested_until: None,
@@ -192,7 +193,7 @@ impl Panel {
     }
     fn snapshot(&self, accepted: bool) -> Value {
         json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
-            "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.state,
+            "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.status.as_ref().map(|s|&s.state),
             "remaining":self.expires.map(|t|t.saturating_duration_since(Instant::now()).as_secs()),
             "full_remaining":self.full_until.map(|t|t.duration_since(SystemTime::now()).unwrap_or_default().as_secs()),
             "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
@@ -200,8 +201,11 @@ impl Panel {
 }
 
 #[derive(Clone, Default)]
-pub struct Controller(Arc<Mutex<Panel>>);
+pub struct Controller(Arc<Mutex<Panel>>, bool);
 impl Controller {
+    pub fn shared() -> Self {
+        Self(Arc::default(), true)
+    }
     fn with<T>(&self, f: impl FnOnce(&mut Panel) -> T) -> T {
         let mut p = self.0.lock().expect("menu state");
         p.tick();
@@ -210,7 +214,9 @@ impl Controller {
     fn handle(&self, cmd: Command) -> Value {
         self.with(|p| {
             let ok = p.command(cmd);
-            p.snapshot(ok)
+            let mut snapshot = p.snapshot(ok);
+            snapshot["shared"] = json!(self.1);
+            snapshot
         })
     }
     pub fn revision(&self) -> Uuid {
@@ -236,10 +242,10 @@ impl Controller {
             }
         })
     }
-    pub fn update(&self, state: Option<State>, expires: Instant) {
+    pub fn update(&self, status: Option<Status>, expires: Instant) {
         self.with(|p| {
             if p.phase == Phase::Running {
-                p.state = state;
+                p.status = status;
                 p.expires = Some(expires);
             }
         })
@@ -252,16 +258,40 @@ impl Controller {
             let history = std::mem::take(&mut p.history);
             *p = Panel {
                 history,
+                last_ping: p.last_ping,
                 error,
                 ..Default::default()
             };
         })
     }
-    pub fn details(&self) -> Value {
+    pub fn is_shared(&self) -> bool {
+        self.1
+    }
+    // Read policy and phase under the same lock. Only the typed browser
+    // metadata comes from polling. Never cache or expose a mail response here.
+    pub fn status(&self) -> Value {
         self.with(|p| {
-            json!({"policy":p.policy,"paused":p.paused,"phase":p.phase,
+            let mut reply = match p.phase {
+                Phase::Requested => json!({"state":"approval_required"}),
+                Phase::Starting => json!({"state":"starting"}),
+                Phase::Closed | Phase::Closing => json!({"state":"closed"}),
+                Phase::Running if p.paused => json!({"state":"paused"}),
+                Phase::Running => match &p.status {
+                    Some(status) => json!(status),
+                    None => json!({"state":"unconfirmed"}),
+                },
+            };
+            reply["access"] = match (p.phase, p.paused, p.policy) {
+                (Phase::Running, false, Policy::Headers) => json!("headers"),
+                (Phase::Running, false, _) => json!("read"),
+                _ => Value::Null,
+            };
+            reply["demo"] = json!(false);
+            reply["version"] = json!(env!("CARGO_PKG_VERSION"));
+            reply["menu"] = json!({"policy":p.policy,"paused":p.paused,"phase":p.phase,"shared":self.1,
                 "connected":p.last_ping.elapsed().is_ok_and(|age|age<LEASE),
-                "full_remaining":p.full_until.map(|t| t.duration_since(SystemTime::now()).unwrap_or_default().as_secs())})
+                "full_remaining":p.full_until.map(|t| t.duration_since(SystemTime::now()).unwrap_or_default().as_secs())});
+            reply
         })
     }
     pub fn authorize(&self, req: &Request) -> Result<Policy, Failure> {

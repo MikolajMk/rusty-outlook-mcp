@@ -18,7 +18,7 @@ pub struct Listener {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
-fn private_dir(home: &Path) -> io::Result<PathBuf> {
+pub(crate) fn private_dir(home: &Path) -> io::Result<PathBuf> {
     let dir = home.join(".rusty-outlook-mcp");
     if let Err(e) = fs::DirBuilder::new().mode(0o700).create(&dir)
         && e.kind() != io::ErrorKind::AlreadyExists

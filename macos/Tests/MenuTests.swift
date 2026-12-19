@@ -10,12 +10,13 @@ struct MenuTests {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let data = Data(#"""
-        {"pid":42,"phase":"running","state":"mail_list","policy":"restricted","revision":"fixture",
+        {"pid":42,"phase":"running","state":"mail_list","policy":"restricted","revision":"fixture","shared":true,
          "accepted":true,"paused":false,"remaining":842,"full_remaining":null,"error":null,
          "version":"test","history":[{"operation":"read","time":100,"outcome":"denied"},
          {"operation":"list","time":90,"outcome":"ok"}]}
         """#.utf8)
         let session = try decoder.decode(Snapshot.self, from: data)
+        precondition(session.isShared)
         precondition(session.status == "Skrzynka gotowa" && session.remaining == 842)
         precondition(session.history.first?.result == "Odmowa")
         precondition(model.choice == .restricted)
@@ -34,8 +35,10 @@ struct MenuTests {
                 var other = try JSONSerialization.jsonObject(with: data) as! [String: Any]
                 other["pid"] = 43
                 other["paused"] = true
+                other["shared"] = nil
                 model.peers.append(try decoder.decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: other)))
                 model.follow(43)
+                precondition(model.current?.isShared == false)
                 precondition(model.current?.status == "Dostęp wstrzymany")
                 model.follow(42)
                 precondition(model.current == session)

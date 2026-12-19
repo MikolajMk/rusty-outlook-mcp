@@ -62,7 +62,11 @@ impl Session {
     fn new(mode: Mode) -> Self {
         Self {
             mode,
-            menu: (mode == Mode::Menu).then(Controller::default),
+            menu: match mode {
+                Mode::Menu => Some(Controller::default()),
+                Mode::Http => Some(Controller::shared()),
+                _ => None,
+            },
             last_poll: None,
             browser: None,
             access: None,
@@ -108,7 +112,7 @@ impl Session {
                 .last_poll
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
         {
-            let state = browser.status().ok().map(|s| s.state);
+            let state = browser.status().ok();
             menu.update(
                 state,
                 (self.started + MAX_SESSION).min(self.last_use + IDLE),
@@ -174,25 +178,13 @@ impl Session {
         let status = matches!(req, Request::Status | Request::Open | Request::Close);
         let demo = self.mode == Mode::Demo;
         if let Some(menu) = &self.menu {
-            let details = menu.details();
-            if details["phase"] != "running" || details["paused"] == true {
-                let state = match details["phase"].as_str() {
-                    Some("running") => "paused",
-                    Some("requested") => "approval_required",
-                    Some("starting") => "starting",
-                    _ => "closed",
-                };
-                return if status {
-                    Ok(
-                        json!({"state":state,"access":null,"menu":details,"demo":false,"version":VERSION}),
-                    )
-                } else {
-                    Err(match state {
-                        "paused" => Failure::AccessDenied,
-                        "approval_required" => Failure::ApprovalRequired,
-                        _ => Failure::Closed,
-                    })
-                };
+            if status {
+                return Ok(menu.status());
+            }
+            match menu.phase() {
+                Phase::Requested => return Err(Failure::ApprovalRequired),
+                Phase::Running => {}
+                _ => return Err(Failure::Closed),
             }
         }
         let Some(browser) = self.browser.as_mut() else {
@@ -217,14 +209,6 @@ impl Session {
             reply["access"] = json!(access);
             reply["demo"] = json!(demo);
             reply["version"] = json!(VERSION);
-            if let Some(menu) = &self.menu {
-                reply["menu"] = menu.details();
-                reply["access"] = if reply["menu"]["policy"] == "headers" {
-                    json!("headers")
-                } else {
-                    json!("read")
-                };
-            }
             return Ok(reply);
         }
         let policy = match &self.menu {
@@ -272,6 +256,7 @@ pub struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+#[derive(Clone)]
 pub struct Queue {
     sender: mpsc::SyncSender<(Work, Option<uuid::Uuid>)>,
     menu: Option<Controller>,
@@ -279,6 +264,15 @@ pub struct Queue {
 }
 impl Queue {
     pub fn try_send(&self, work: Work) -> Result<(), mpsc::TrySendError<Work>> {
+        // A status request must not compete with mail or wait for another
+        // client's approval dialog. Reading the panel cannot extend the grant.
+        if work.request == Request::Status
+            && let Some(menu) = &self.menu
+            && menu.is_shared()
+        {
+            let _ = work.reply.send(Ok(menu.status()));
+            return Ok(());
+        }
         // Revocation preempts a pending decision even if the bounded queue is full.
         if work.request == Request::Close {
             self.revoke.store(true, Ordering::Release);
@@ -295,11 +289,26 @@ impl Queue {
     }
 }
 impl Worker {
+    #[cfg(test)]
+    pub fn offline_shared() -> (Self, Queue, Controller) {
+        let mut session = Session::new(Mode::Http);
+        let menu = session.menu.clone().unwrap();
+        session.browser = Some(Browser::start(Mode::Demo, true).unwrap());
+        session.access = Some(Access::Read);
+        assert!(menu.test_command("start", Some(Policy::Restricted)));
+        menu.running(Instant::now() + IDLE);
+        let (worker, queue) = Self::start(session, None).unwrap();
+        (worker, queue, menu)
+    }
+
     pub fn spawn(mode: Mode) -> std::io::Result<(Self, Queue)> {
+        let session = Session::new(mode);
+        let listener = session.menu.clone().map(Listener::start).transpose()?;
+        Self::start(session, listener)
+    }
+    fn start(mut session: Session, listener: Option<Listener>) -> std::io::Result<(Self, Queue)> {
         let (send, recv) = mpsc::sync_channel(1);
-        let mut session = Session::new(mode);
         let menu = session.menu.clone();
-        let listener = menu.clone().map(Listener::start).transpose()?;
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let queue = Queue {
@@ -441,6 +450,53 @@ mod tests {
             Err(Failure::RateLimited)
         );
         assert!(denied.reserve(start + Duration::from_secs(30)).is_ok());
+    }
+
+    #[test]
+    fn shared_status_does_not_queue_or_disclose_previous_rows_after_pause() {
+        let (sender, _rx) = mpsc::sync_channel(0);
+        let menu = Controller::shared();
+        let queue = Queue {
+            menu: Some(menu.clone()),
+            sender,
+            revoke: Arc::new(AtomicBool::new(false)),
+        };
+        let status = || {
+            let (reply, mut rx) = oneshot::channel();
+            assert!(
+                queue
+                    .try_send(Work {
+                        request: Request::Status,
+                        reply
+                    })
+                    .is_ok()
+            );
+            rx.try_recv().unwrap().unwrap()
+        };
+        assert_eq!(status()["state"], "closed");
+        assert!(menu.test_command("start", Some(Policy::Headers)));
+        let expiry = Instant::now() + IDLE;
+        menu.running(expiry);
+        menu.update(
+            Some(crate::browser::Status {
+                state: crate::browser::State::MailList,
+                search: true,
+                folders: true,
+                list: true,
+                rendered_rows: 17,
+            }),
+            expiry,
+        );
+        assert_eq!(status()["access"], "headers");
+        assert_eq!(status()["rendered_rows"], 17);
+        assert!(menu.test_command("pause", None));
+        let paused = status();
+        assert_eq!(paused["state"], "paused");
+        assert_eq!(paused["menu"]["shared"], true);
+        assert!(paused["access"].is_null());
+        assert!(paused.get("rendered_rows").is_none());
+        assert!(menu.test_command("end", None));
+        assert_eq!(status()["state"], "closed");
     }
 
     #[test]

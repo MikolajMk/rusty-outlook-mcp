@@ -13,6 +13,8 @@ use std::io;
 use std::time::{Duration, Instant};
 
 const HELP: &str = "rusty-outlook-mcp
+  http init               create a private local access token if missing
+  http                    shared menu-controlled MCP on 127.0.0.1:40617/mcp
   stdio                   status-only MCP server
   stdio --menu            use the bundled macOS menu to control a session
   stdio --ask-access      choose access locally for each new session
@@ -30,6 +32,8 @@ fn main() -> io::Result<()> {
         .collect::<Vec<_>>()
         .as_slice()
     {
+        ["http", "init"] => mcp::http::init(),
+        ["http"] => mcp::http::serve(),
         ["stdio"] => mcp::serve(Mode::Status),
         ["stdio", "--menu"] => mcp::serve(Mode::Menu),
         ["stdio", "--ask-access"] => mcp::serve(Mode::Ask),

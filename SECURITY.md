@@ -8,9 +8,19 @@ A sender can put instructions in the subject, display name, message body or a se
 
 A full-access coding agent on the same Mac can modify its environment, operate the UI or use another tool. This server cannot confine such an agent or prevent onward disclosure of already released data. The client, model provider, OS, browser and owner are trusted. A local click is evidence of browser input, not proof of a person's identity. Use only accounts whose policies allow mailbox automation and disclosure to the selected client and model.
 
+## Shared HTTP service
+
+The optional macOS LaunchAgent runs the bundled `http` command as the logged-in user. One process owns the menu, worker, grant, activity history, rate budget and temporary Outlook profile. All HTTP clients with the same bearer token have the **same authority** and share the current view. An approved search changes that view for everyone. New snapshots invalidate previous handles, even across clients. Do not mix clients of different trust levels. Use separate stdio processes for isolation.
+
+The endpoint accepts MCP POST requests only at `http://127.0.0.1:40617/mcp`. It validates the exact host and rejects Origin, forwarding headers, query strings, and missing, duplicated or invalid Authorization values. Authentication runs before SDK dispatch. The server removes the bearer header before passing a request to MCP and marks responses non-cacheable. It bounds connections, header time, request size (64 KiB) and connection lifetime. Do not expose it through proxies or tunnels. Local HTTP does not provide TLS or protection against privileged software on the host.
+
+The SDK manages stateless Streamable HTTP requests. Client disconnects do not own the Outlook lifecycle. Any authorized client can request opening, read within the current policy and close the shared mailbox. The agent instructions reserve closing for explicit owner requests. The server cannot verify the chat instruction. Only the owner panel can start or expand the grant. Full read authorizes **all** connected token holders until expiry, pause or revocation.
+
+The installer creates a random 32-byte credential encoded as hex in `~/.rusty-outlook-mcp/http.token`. The loader checks owner, regular file type, mode 0600, size and link count and refuses symlinks. No token is stored in the LaunchAgent, command arguments or source tree. Protect the client's copy of the Authorization header too. Plaintext client configuration, local shell access and tools that read client settings can expose the token. If exposed, stop the service before rotating both copies as described in the README. Changing the file alone does not revoke a running service's credential.
+
 ## Menu permissions
 
-The bundled `stdio --menu` server starts closed. An agent may request a session. Only the owner can start it in the native macOS panel. Each stdio process has its own policy, temporary profile and private control socket. Starting a new client does not inherit another client's grant. No MCP tool can start a menu session on its own, switch modes, confirm a review, extend full access or resume a paused session.
+The bundled `http` and `stdio --menu` servers start closed. An agent may request a session. Only the owner can start it in the native macOS panel. Each stdio process has its own policy, temporary profile and private control socket. No MCP tool can start a menu session on its own, switch modes, confirm a review, extend full access or resume a paused session.
 
 | Menu policy | What is released without further approval |
 | --- | --- |
@@ -47,7 +57,7 @@ Grants apply to the active view, including any shared mailbox the owner opens th
 
 The fixed inspection functions run in an isolated JavaScript world. Input is passed as values. The extractor skips common hidden elements, controls, quoted blocks and attributes. Rust validates result shapes and sizes, removes invisible characters and masks common links, numeric codes and credentials before the requested text limit. It does not anonymize names or guarantee detection of all secrets, hidden text or malicious instructions. It may suppress legitimate text. Results are marked untrusted in both MCP representations. Never auto-render them as active HTML or follow links found in them.
 
-There is no HTTP listener. The Rust SDK bounds incoming stdio frames at 64 KiB. One worker serializes Chrome operations and at most one more request can wait. Errors use fixed messages. The server does not write mail, queries or decisions to application logs. If a host needs an audit trail, record tool names, time and decisions only, with restricted access and retention. Avoid raw parameters and results.
+Only the `http` command starts a TCP listener. The Rust SDK bounds incoming stdio frames at 64 KiB. One worker serializes Chrome operations and at most one more request can wait. Browser errors use fixed messages. The server does not write mail, queries or decisions to application logs. If a host needs an audit trail, record tool names, time and decisions only, with restricted access and retention. Avoid raw parameters and results.
 
 Browser exit, expiry, normal stdin closure, SIGINT and SIGTERM trigger cleanup. A forced kill, OS crash, filesystem error or power failure may leave sensitive outlook-probe-* directories in the system temporary directory. The server cannot erase history or copies retained by Microsoft, macOS, the client or the model provider.
 
