@@ -105,12 +105,20 @@ impl Session {
                 return;
             }
             Phase::Starting => {
+                // A background sign-in challenge can move a running session
+                // back here. Release Chrome's profile lock before relaunching.
+                self.pending = None;
+                self.access = None;
+                self.browser = None;
+                let Some(window) = menu.starting_window() else {
+                    return;
+                };
                 let opening = if self.mode == Mode::Http {
                     let result = self
                         .profile
                         .as_ref()
                         .ok_or(Failure::ProfileUnavailable)
-                        .and_then(Browser::start_saved);
+                        .and_then(|profile| Browser::start_saved(profile, window));
                     menu.profile_present(
                         self.profile
                             .as_ref()
@@ -122,13 +130,15 @@ impl Session {
                 };
                 match opening {
                     Ok(browser) => {
+                        menu.running(browser.window_pid());
+                        if menu.phase() != Phase::Running {
+                            return;
+                        }
                         self.browser = Some(browser);
                         self.started = Instant::now();
                         self.last_use = self.started;
                         self.last_poll = None;
-                        self.pending = None;
                         self.access = Some(Access::Read);
-                        menu.running();
                     }
                     Err(e) => menu.closed(Some(e)),
                 }
@@ -144,7 +154,7 @@ impl Session {
         {
             let state = browser.status().ok();
             if let Some(status) = &state {
-                browser.follow_login(&status.state);
+                browser.follow_login(&status.state, self.mode == Mode::Menu);
             }
             if !matches!(
                 state.as_ref().map(|s| &s.state),
@@ -401,7 +411,7 @@ impl Worker {
         menu.profile_present(true);
         session.access = Some(Access::Read);
         assert!(menu.test_command("start", Some(Policy::Restricted)));
-        menu.running();
+        menu.running(None);
         session.maintain();
         let (worker, queue) = Self::start(session, None).unwrap();
         (worker, queue, menu)
@@ -499,7 +509,7 @@ mod tests {
         // Supply a local, synthetic session before any worker dispatch. No navigation.
         s.browser = Some(Browser::start(Mode::Demo, true).unwrap());
         s.access = Some(Access::Read);
-        menu.running();
+        menu.running(None);
         let list = Request::List {
             limit: 1,
             query: None,
@@ -545,7 +555,7 @@ mod tests {
         session.browser = Some(Browser::start(Mode::Demo, true).unwrap());
         session.access = Some(Access::Read);
         assert!(menu.test_command("start", Some(Policy::Restricted)));
-        menu.running();
+        menu.running(None);
         session.maintain();
         assert!(menu.test_command("select", Some(Policy::Full)));
         session.started = Instant::now() - MAX_SESSION * 3;
@@ -605,7 +615,7 @@ mod tests {
         s.browser = Some(Browser::start(Mode::Demo, true).unwrap());
         s.access = Some(Access::Read);
         assert!(menu.test_command("start", Some(Policy::Restricted)));
-        menu.running();
+        menu.running(None);
         let query = Request::Search {
             query: "Friday".into(),
             limit: 1,
@@ -677,7 +687,7 @@ mod tests {
         };
         assert_eq!(status()["state"], "closed");
         assert!(menu.test_command("start", Some(Policy::Headers)));
-        menu.running();
+        menu.running(None);
         menu.update(Some(crate::browser::Status {
             state: crate::browser::State::MailList,
             search: true,

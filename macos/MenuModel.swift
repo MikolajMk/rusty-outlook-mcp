@@ -1,6 +1,40 @@
 import AppKit
 import SwiftUI
 
+// Keep a freshly authenticated browser alive for session-only sign-ins.
+// Only act on a direct Chrome child of the verified HTTP worker, never the
+// frontmost application, a personal Chrome profile or another MCP's window.
+@MainActor
+struct LoginWindow {
+    private var hidden: NSRunningApplication?
+
+    mutating func update(_ peer: Snapshot?) {
+        guard let peer, peer.isShared, peer.active, peer.background == false,
+              let pid = peer.chromePid, pid > 0 else {
+            hidden = nil
+            return
+        }
+        if hidden?.isTerminated == true || hidden?.processIdentifier != pid { hidden = nil }
+        let reveal = peer.state == "sign_in"
+        guard (peer.signedIn && hidden == nil) || reveal,
+              let chrome = NSRunningApplication(processIdentifier: pid),
+              chrome.bundleIdentifier == "com.google.Chrome" else { return }
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size,
+              info.pbi_ppid == peer.pid else { return }
+        if reveal {
+            // AppKit may apply a hide asynchronously even if hide() returned
+            // false. Recheck actual visibility on a Microsoft challenge.
+            hidden = nil
+            if chrome.isHidden { _ = chrome.unhide() }
+        } else if chrome.isHidden || chrome.hide() {
+            // Respect a manual restore until the next sign-in.
+            hidden = chrome
+        }
+    }
+}
+
 @MainActor
 final class MenuModel: ObservableObject {
     @Published var peers: [Snapshot] = []
@@ -15,6 +49,7 @@ final class MenuModel: ObservableObject {
     @Published private(set) var warning: String?
     @Published private(set) var busy = false
     private let control = Control()
+    private var loginWindow = LoginWindow()
     private var generation = 0
     private var polling: Task<Void, Never>?
     private var activity: NSObjectProtocol?
@@ -55,6 +90,7 @@ final class MenuModel: ObservableObject {
         let live = await control.scan()
         let installed = await control.serviceInstalled
         guard stamp == generation else { return }
+        loginWindow.update(live.first(where: \.isShared))
         if serviceInstalled != installed { serviceInstalled = installed }
         let newShared = !peers.contains(where: \.isShared) && live.first?.isShared == true
         let preferShared = newShared && current?.active != true

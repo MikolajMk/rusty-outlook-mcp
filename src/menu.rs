@@ -2,6 +2,7 @@
 //! Every policy change invalidates work already queued or awaiting approval.
 mod transport;
 use crate::browser::{Failure, State, Status};
+use crate::pipe::Window;
 use crate::policy::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -15,6 +16,36 @@ use uuid::Uuid;
 const FULL_IDLE: Duration = Duration::from_secs(60 * 60);
 const LEASE: Duration = Duration::from_secs(15);
 const REQUEST: Duration = Duration::from_secs(300);
+// A silent SSO redirect can briefly pass through Microsoft's login page.
+const SSO_GRACE: Duration = Duration::from_secs(8);
+const RESUME_WAIT: Duration = Duration::from_secs(45);
+
+#[derive(Default)]
+struct SilentResume {
+    waiting: Option<Instant>,
+    sign_in: Option<Instant>,
+}
+
+impl SilentResume {
+    // Called only on a fresh observation from the browser worker. Status
+    // requests and the passage of time alone cannot open a window.
+    fn needs_login(&mut self, state: Option<&State>, now: Instant) -> bool {
+        if state == Some(&State::MailList) {
+            *self = Self::default();
+        } else {
+            self.waiting.get_or_insert(now);
+        }
+        if state != Some(&State::SignIn) {
+            self.sign_in = None;
+            return false;
+        }
+        now.duration_since(*self.sign_in.get_or_insert(now)) >= SSO_GRACE
+    }
+
+    fn stalled(&self) -> bool {
+        self.waiting.is_some_and(|t| t.elapsed() >= RESUME_WAIT)
+    }
+}
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -49,6 +80,7 @@ pub enum Phase {
 enum Command {
     Status,
     Start { revision: String, policy: Policy },
+    Show { revision: String },
     Select { revision: String, policy: Policy },
     End { revision: String },
     SignOut { revision: String },
@@ -65,6 +97,8 @@ struct Panel {
     phase: Phase,
     policy: Policy,
     saved_profile: bool,
+    silent: Option<SilentResume>,
+    chrome_pid: Option<u32>,
     status: Option<Status>,
     // On macOS Instant tracks awake time. Sleep should count towards Full
     // Read inactivity, but a sleeping Mac does not mean the panel crashed.
@@ -81,6 +115,8 @@ impl Default for Panel {
             phase: Phase::Closed,
             policy: Policy::default(),
             saved_profile: false,
+            silent: None,
+            chrome_pid: None,
             status: None,
             last_ping: None,
             requested_until: None,
@@ -109,6 +145,8 @@ impl Panel {
     fn end(&mut self, phase: Phase) {
         self.change(phase);
         self.status = None;
+        self.silent = None;
+        self.chrome_pid = None;
         self.full_activity = None;
         self.policy = Policy::Restricted;
     }
@@ -147,6 +185,40 @@ impl Panel {
             .as_ref()
             .is_some_and(|s| s.state == State::MailList)
     }
+    fn can_show(&self) -> bool {
+        self.phase == Phase::Running && self.silent.as_ref().is_some_and(SilentResume::stalled)
+    }
+    fn start_interactive(&mut self) {
+        self.restrict("reauth");
+        self.silent = None;
+        self.status = None;
+        self.change(Phase::Starting);
+    }
+    fn observe(&mut self, status: Option<Status>, now: Instant) {
+        if self.phase != Phase::Running {
+            return;
+        }
+        let state = status.as_ref().map(|s| &s.state);
+        if matches!(state, Some(State::SignIn | State::OutsideOutlook)) {
+            // Invalidate queued work immediately, even during the SSO grace period.
+            if self.policy != Policy::Full && self.mail_ready() {
+                self.change(Phase::Running);
+            }
+            self.restrict("reauth");
+        }
+        if let Some(silent) = &mut self.silent {
+            if silent.needs_login(state, now) {
+                self.start_interactive();
+                return;
+            }
+            if state == Some(&State::SignIn) {
+                // There is no sign-in window to direct the user to yet.
+                self.status = None;
+                return;
+            }
+        }
+        self.status = status;
+    }
     fn command(&mut self, cmd: Command) -> bool {
         self.last_ping = Some(Instant::now());
         let revision = self.revision.to_string();
@@ -163,8 +235,12 @@ impl Panel {
             {
                 self.policy = policy;
                 self.error = None;
+                self.silent = self.saved_profile.then(SilentResume::default);
                 self.change(Phase::Starting);
                 self.record("start", "ok");
+            }
+            Command::Show { revision: r } if r == revision && self.can_show() => {
+                self.start_interactive();
             }
             Command::Select {
                 revision: r,
@@ -211,6 +287,8 @@ impl Panel {
         json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
             "phase":self.phase,"policy":self.policy,"state":self.status.as_ref().map(|s|&s.state),
             "saved_profile":self.saved_profile,
+            "background":self.silent.is_some(), "can_show":self.can_show(),
+            "chrome_pid":self.chrome_pid,
             "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
     }
 }
@@ -249,25 +327,27 @@ impl Controller {
             }
         })
     }
-    pub fn running(&self) {
+    pub fn starting_window(&self) -> Option<Window> {
+        self.with(|p| {
+            (p.phase == Phase::Starting).then_some(if p.silent.is_some() {
+                Window::Headless
+            } else {
+                Window::Interactive
+            })
+        })
+    }
+    pub fn running(&self, chrome_pid: Option<u32>) {
         self.with(|p| {
             if p.phase == Phase::Starting {
+                if self.1 && p.silent.is_none() {
+                    p.chrome_pid = chrome_pid;
+                }
                 p.change(Phase::Running);
             }
         })
     }
     pub fn update(&self, status: Option<Status>) {
-        self.with(|p| {
-            if p.phase == Phase::Running {
-                if status
-                    .as_ref()
-                    .is_some_and(|s| matches!(s.state, State::SignIn | State::OutsideOutlook))
-                {
-                    p.restrict("reauth");
-                }
-                p.status = status;
-            }
-        })
+        self.with(|p| p.observe(status, Instant::now()))
     }
     pub fn profile_present(&self, present: bool) {
         self.with(|p| p.saved_profile = self.1 && present);

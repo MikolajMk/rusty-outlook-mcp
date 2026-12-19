@@ -1,6 +1,6 @@
 //! Only fixed operations cross the browser boundary. Never return page URLs,
 //! unexpected fields, exception descriptions or Chrome identifiers to a client.
-use crate::pipe::Chrome;
+use crate::pipe::{Chrome, Window};
 use crate::policy::{Access, Mode, Request, valid_id};
 use crate::privacy::clean;
 mod review;
@@ -140,19 +140,19 @@ impl Failure {
             Self::AccessDenied => "This session does not allow that operation.",
             Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
             Self::OutsideOutlook | Self::OutsideMail | Self::MailNotReady => {
-                "Go to Outlook Mail in the dedicated window and check outlook_status."
+                "Check outlook_status and the Outlook MCP menu. Only the owner can complete sign-in."
             }
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
             Self::SearchUnconfirmed => {
-                "Search not verified. Restore Outlook from the Dock and exit search to return to the folder. Check the view before listing headers."
+                "Search not verified. Check outlook_status before listing headers. The shared view may have changed."
             }
             Self::SearchUnavailable => {
-                "Search not verified. Search manually in Outlook, then list the visible results."
+                "Search unavailable in this view. Check outlook_status before listing headers."
             }
             Self::ReadingPaneUnconfirmed => {
                 "The reading pane could not be matched. The mail may have been marked as read."
             }
-            Self::NetworkError => "Check the network and the Outlook window.",
+            Self::NetworkError => "Check the network and the Outlook MCP menu.",
             Self::Busy => "Wait for the current operation to finish.",
             Self::Cancelled => "The request was cancelled.",
             Self::TabChanged | Self::InvalidResponse => {
@@ -192,22 +192,28 @@ impl Browser {
 
     #[cfg(test)]
     pub fn offline_saved(profile: &crate::profile::Profile) -> Self {
-        let mut browser = Self::attach(Chrome::saved(profile, true).unwrap()).unwrap();
+        let mut browser =
+            Self::attach(Chrome::saved(profile, Window::Headless, true).unwrap()).unwrap();
         browser.set_document(DEMO).unwrap();
         browser.demo = true;
         browser
     }
 
-    pub fn start_saved(profile: &crate::profile::Profile) -> Result<Self> {
-        let chrome = Chrome::saved(profile, false).map_err(|_| Failure::ProfileUnavailable)?;
+    pub fn start_saved(profile: &crate::profile::Profile, window: Window) -> Result<Self> {
+        let chrome =
+            Chrome::saved(profile, window, false).map_err(|_| Failure::ProfileUnavailable)?;
         let mut browser = Self::attach(chrome).map_err(|_| Failure::BrowserUnavailable)?;
         browser.navigate()?;
         Ok(browser)
     }
 
-    // Minimize once per sign-in, never on every poll. If Microsoft needs
-    // interactive authentication again, bring back the same dedicated window.
-    pub fn follow_login(&mut self, state: &State) {
+    pub fn window_pid(&self) -> Option<u32> {
+        self.chrome.window_pid()
+    }
+
+    // The shared menu hides its own interactive Chrome via AppKit. A private
+    // stdio window still minimizes once and respects a manual restore.
+    pub fn follow_login(&mut self, state: &State, private_window: bool) {
         let ready = match state {
             State::MailList => true,
             State::SignIn => false,
@@ -218,7 +224,9 @@ impl Browser {
                 self.world = Uuid::new_v4();
             }
             // Window management is best effort. It cannot grant access.
-            let _ = self.chrome.set_minimized(ready);
+            if private_window {
+                let _ = self.chrome.set_minimized(ready);
+            }
             self.mail_ready = ready;
         }
     }
@@ -374,10 +382,13 @@ impl Browser {
     }
 
     fn data(&mut self, request: Request) -> Result<Value> {
-        // macOS stops animation frames and viewport observers in a minimized
+        // macOS stops animation frames and viewport observers in a hidden
         // tab. Only emulate focus for the authorized operation, never while
         // polling, waiting for approval, signing in, or sitting idle.
-        if !self.mail_ready || !self.chrome.minimized().map_err(|_| Failure::TabChanged)? {
+        if !self.mail_ready
+            || self.window_pid().is_none()
+            || self.evaluate("function(){return document.hidden}", Value::Null)? != true
+        {
             return self.extract(request);
         }
         self.chrome

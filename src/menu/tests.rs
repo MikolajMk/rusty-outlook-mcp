@@ -10,7 +10,7 @@ fn owner(c: &Controller, action: &str, policy: Option<Policy>) -> Value {
 fn running(policy: Policy) -> Controller {
     let c = Controller::default();
     assert_eq!(owner(&c, "start", Some(policy))["accepted"], true);
-    c.running();
+    c.running(None);
     c.update(Some(mail()));
     c
 }
@@ -28,6 +28,117 @@ fn read() -> Request {
         id: "private-id".into(),
         max_chars: 100,
     }
+}
+
+fn reconnect(policy: Policy) -> Controller {
+    let c = Controller::shared();
+    c.profile_present(true);
+    c.request();
+    assert_eq!(c.starting_window(), None);
+    assert!(c.test_command("start", Some(policy)));
+    assert_eq!(c.starting_window(), Some(Window::Headless));
+    c.running(None);
+    c
+}
+
+fn observe(c: &Controller, state: State, time: Instant) {
+    c.with(|p| p.observe(Some(Status { state, ..mail() }), time));
+}
+
+#[test]
+fn first_login_is_visible_and_only_the_local_menu_receives_the_chrome_pid() {
+    let c = Controller::shared();
+    assert!(c.test_command("start", Some(Policy::Restricted)));
+    assert_eq!(c.starting_window(), Some(Window::Interactive));
+    c.profile_present(true);
+    c.running(Some(12345));
+    c.update(Some(mail()));
+    let local = c.handle(Command::Status);
+    assert_eq!(local["background"], false);
+    assert_eq!(local["chrome_pid"], 12345);
+    assert!(c.status().get("chrome_pid").is_none());
+    assert!(c.status()["menu"].get("chrome_pid").is_none());
+    assert!(!c.test_command("show", None));
+    c.closed(None);
+    assert!(c.handle(Command::Status)["chrome_pid"].is_null());
+    assert!(c.test_command("start", Some(Policy::Headers)));
+    assert_eq!(c.starting_window(), Some(Window::Headless));
+}
+
+#[test]
+fn redirects_do_not_open_windows_or_extend_full_read() {
+    let c = reconnect(Policy::Restricted);
+    c.update(Some(mail()));
+    assert!(c.test_command("select", Some(Policy::Full)));
+    let revision = c.revision();
+    let now = Instant::now();
+    observe(&c, State::SignIn, now);
+    assert_ne!(c.revision(), revision);
+    assert_eq!(c.status()["menu"]["policy"], "restricted");
+    assert!(c.status()["access"].is_null());
+    assert_eq!(c.authorize(&read()), Err(Failure::MailNotReady));
+    assert!(!c.test_command("select", Some(Policy::Full)));
+    observe(&c, State::SignIn, now + SSO_GRACE - Duration::from_secs(1));
+    observe(&c, State::Unconfirmed, now + SSO_GRACE);
+    observe(&c, State::SignIn, now + 2 * SSO_GRACE);
+    observe(&c, State::MailList, now + 2 * SSO_GRACE);
+    assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
+    assert_eq!(c.handle(Command::Status)["background"], true);
+    assert!(!c.test_command("show", None));
+}
+
+#[test]
+fn persistent_microsoft_login_restarts_once_and_keeps_headers_only() {
+    let c = reconnect(Policy::Headers);
+    let now = Instant::now();
+    observe(&c, State::SignIn, now - SSO_GRACE);
+    // Neither a status poll nor the passage of time is a fresh observation.
+    assert_eq!(c.handle(Command::Status)["phase"], "running");
+    let revision = c.revision();
+    observe(&c, State::SignIn, now);
+    assert_eq!(c.starting_window(), Some(Window::Interactive));
+    assert_ne!(revision, c.revision());
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+    assert!(c.status()["access"].is_null());
+    c.running(Some(12345));
+    observe(&c, State::SignIn, now + 2 * SSO_GRACE);
+    assert_eq!(c.status()["state"], "sign_in");
+    assert_eq!(c.starting_window(), None);
+    c.update(Some(mail()));
+    assert_eq!(c.status()["access"], "headers");
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+}
+
+#[test]
+fn stalled_resume_requires_an_explicit_local_action_and_can_be_revoked() {
+    for state in [
+        State::NetworkError,
+        State::Unconfirmed,
+        State::OutsideOutlook,
+        State::OutsideMail,
+    ] {
+        let c = reconnect(Policy::Restricted);
+        assert!(!c.test_command("show", None));
+        observe(&c, state, Instant::now() - RESUME_WAIT);
+        assert_eq!(c.phase(), Phase::Running);
+        assert_eq!(c.handle(Command::Status)["can_show"], true);
+        assert_eq!(
+            c.handle(Command::Show {
+                revision: "stale".into()
+            })["accepted"],
+            false
+        );
+        assert!(c.test_command("show", None));
+        assert_eq!(c.starting_window(), Some(Window::Interactive));
+        assert!(c.test_command("sign_out", None));
+        assert_eq!(c.starting_window(), None);
+        c.running(Some(12345));
+        c.update(Some(mail()));
+        assert_eq!(c.phase(), Phase::SigningOut);
+        assert!(c.status()["access"].is_null());
+    }
+    assert!(Request::parse("outlook_show", json!({})).is_none());
+    assert!(Request::parse("outlook_open", json!({"show":true})).is_none());
 }
 
 #[test]
@@ -233,7 +344,7 @@ fn sign_out_revokes_immediately_and_only_the_owner_can_retry_cleanup() {
     c.profile_present(true);
     let stale = c.revision();
     assert!(c.test_command("start", Some(Policy::Restricted)));
-    c.running();
+    c.running(None);
     c.update(Some(mail()));
     assert!(c.test_command("select", Some(Policy::Full)));
     assert_eq!(

@@ -13,6 +13,12 @@ const CHROME: &str = "/Applications/Google Chrome.app/Contents/MacOS/Google Chro
 const MAX_FRAME: usize = 512 * 1024;
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Window {
+    Headless,
+    Interactive,
+}
+
 pub(super) struct Chrome {
     child: Child,
     _temporary: Option<tempfile::TempDir>,
@@ -29,8 +35,16 @@ impl Chrome {
         Self::launch(headless, offline, None)
     }
 
-    pub fn saved(profile: &crate::profile::Profile, offline: bool) -> io::Result<Self> {
-        Self::launch(offline, offline, Some(profile))
+    pub fn saved(
+        profile: &crate::profile::Profile,
+        window: Window,
+        offline: bool,
+    ) -> io::Result<Self> {
+        Self::launch(window == Window::Headless, offline, Some(profile))
+    }
+
+    pub fn window_pid(&self) -> Option<u32> {
+        (!self.headless).then(|| self.child.id())
     }
 
     fn launch(
@@ -107,6 +121,8 @@ impl Chrome {
             .stderr(Stdio::null());
         if headless {
             cmd.arg("--headless=new");
+            // Give Outlook's virtual list a desktop-sized viewport.
+            cmd.arg("--window-size=1440,1000");
         } else {
             // The minimized mailbox still needs bounded search and read timers.
             cmd.arg("--disable-background-timer-throttling");
@@ -198,6 +214,7 @@ impl Chrome {
         Ok(())
     }
 
+    #[cfg(test)]
     pub fn minimized(&mut self) -> io::Result<bool> {
         if self.headless {
             return Ok(false);

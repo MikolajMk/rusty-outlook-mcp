@@ -123,6 +123,9 @@ struct Panel: View {
                 HStack(spacing: 8) {
                     if peer.phase == .requested {
                         Button("Deny") { model.send(.end, to: peer) }
+                    } else if peer.canShow == true {
+                        Button("Open Chrome…") { model.send(.show, to: peer) }
+                            .help("Retry sign-in in the dedicated Outlook browser")
                     } else if peer.phase.changing {
                         ProgressView().controlSize(.small)
                     }
@@ -137,7 +140,8 @@ struct Panel: View {
                             model.send(.start, to: peer, policy: model.choice)
                         }
                         .buttonStyle(.borderedProminent)
-                        .help(peer.isShared ? "Connect Outlook for all HTTP clients" : "Start a private session")
+                        .help(peer.savedProfile == true ? "Try to reconnect in the background" :
+                            (peer.isShared ? "Connect Outlook for all HTTP clients" : "Start a private session"))
                     }
                 }.controlSize(.small).frame(minHeight: 20).disabled(model.busy)
             }

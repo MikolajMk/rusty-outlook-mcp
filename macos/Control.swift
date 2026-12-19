@@ -73,6 +73,8 @@ struct Snapshot: Decodable, Equatable, Identifiable {
     var clientLabel: String { isShared ? "Shared HTTP" : "stdio · PID \(pid)" }
     let accepted: Bool
     let savedProfile: Bool?
+    let background, canShow: Bool?
+    let chromePid: Int32?
     var canSignOut: Bool {
         active || phase == .starting || (isShared && savedProfile == true && (phase == .closed || phase == .requested))
     }
@@ -86,13 +88,18 @@ struct Snapshot: Decodable, Equatable, Identifiable {
         case .closed:
             if error == "sign_out_failed" { return "Sign-out failed" }
             if error == "profile_unavailable" { return "Profile unavailable" }
+            if error == "network_error" { return "Offline" }
             if error != nil { return "Chrome unavailable" }
             return canSignOut ? "Profile saved" : "Signed out"
         case .signingOut: return "Signing out…"
         case .requested: return "Sign-in requested"
-        case .starting: return "Opening…"
+        case .starting: return background == true ? "Reconnecting…" : "Opening…"
         case .closing: return "Closing…"
         case .running:
+            if background == true && !signedIn {
+                if state == "network_error" { return "Offline" }
+                return canShow == true ? "Sign-in may be needed" : "Reconnecting…"
+            }
             switch state {
             case "mail_list": return "Signed in"
             case "sign_in": return "Sign in via Chrome"
@@ -105,7 +112,7 @@ struct Snapshot: Decodable, Equatable, Identifiable {
 }
 
 struct Command: Encodable, Sendable {
-    enum Action: String, Encodable { case status, start, select, end, signOut = "sign_out" }
+    enum Action: String, Encodable { case status, start, show, select, end, signOut = "sign_out" }
     let action: Action
     var revision: String?
     var policy: Policy?

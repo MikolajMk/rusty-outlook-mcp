@@ -10,12 +10,16 @@ Click the envelope. **MCP Server** shows the local connection. **Microsoft Outlo
 
 1. Choose **Permissions**. The default is **Restricted**.
 2. Click **Sign In…**. Complete sign-in and MFA in the dedicated Chrome window if prompted. Never share credentials, codes or session data with an agent.
-3. When the menu shows **Signed in**, Chrome minimizes automatically. Leave that window running. You can restore it from the Dock to inspect Outlook. If Microsoft asks you to sign in again, the app brings the window back.
+3. When the menu shows **Signed in**, the shared HTTP service hides its dedicated Chrome window. Leave that browser running. The next **Reconnect** tries the saved profile without opening a window.
 4. To end access and clear the local sign-in, choose **Sign Out…** and confirm. This removes the Outlook MCP profile and its cached mail from this Mac. Other Chrome profiles and devices are unaffected.
 
 ### Sign-in and permissions
 
 Menu-controlled sessions have no fixed end time. The shared HTTP service keeps its dedicated profile when you quit the panel, close the Chrome window manually or restart your Mac. To use it again, click **Reconnect**. **Profile saved** means the local profile exists. Microsoft or your organization may still require sign-in or MFA under its [session policies](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-session-lifetime). The service always starts with access closed.
+
+On reconnect, the shared service starts Chrome in headless mode. A brief Microsoft sign-in redirect can complete silently. If the sign-in page persists for at least eight seconds, the service opens the dedicated login window. If the background session still cannot reach mail after 45 seconds, **Open Chrome…** lets you retry in a visible window. This can help with an organization-specific sign-in flow. Check your connection first if the menu says **Offline**.
+
+After interactive login, macOS hides the dedicated Chrome app to keep the current sign-in alive. Its application icon may remain in the Dock. A new Microsoft sign-in prompt brings the window back. Private `stdio --menu` sessions still minimize their temporary window.
 
 Sign out before switching accounts or uninstalling. To revoke remote sessions, use Microsoft's account controls. Each stdio session, demo and review uses a temporary profile.
 
@@ -29,13 +33,13 @@ In **Restricted**, the agent asks in the conversation before submitting a search
 
 **Use Restricted only with trusted agents.** The server takes the client's word for your answer. It cannot verify who replied and never reads your chat history. For independent local review before releasing mail, use a separate client with `stdio --ask-access`.
 
-**Full Read** requires local confirmation after sign-in. It returns to **Restricted** after one hour without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The window stays connected and headers remain available. **Headers Only** stays unchanged.
+**Full Read** requires local confirmation after sign-in. It returns to **Restricted** after one hour without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The mailbox stays connected and headers remain available. **Headers Only** stays unchanged.
 
-**Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, pending question and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
+**Shared HTTP** gives every client with the token the same access to one Outlook session, including any shared mailbox open in that session. All clients share the view, permissions, pending question and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
 
 **Activity** shows the last eight operations, times and outcomes for the selected process. It omits addresses, subjects, queries, IDs and message text. History clears when the process exits. **Quit Outlook MCP** ends all sessions and quits the panel. The HTTP service stays available. If the panel stops responding, the server revokes active access after 15 seconds.
 
-An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. There is no per-minute or per-session request quota and no cooldown after a refusal. One operation runs in the Outlook window at a time. Up to 20 more requests can wait in arrival order. Further requests return `busy` until a slot opens. Shared HTTP status checks bypass the queue.
+An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. There is no per-minute or per-session request quota and no cooldown after a refusal. Outlook handles one operation at a time. Up to 20 more requests can wait in arrival order. Further requests return `busy` until a slot opens. Shared HTTP status checks bypass the queue.
 
 Standalone stdio without the menu still closes after 15 idle minutes or 30 minutes total. Its local search and open decisions expire after 20 seconds and result previews after 45 seconds. Allow at least 90 seconds for tool calls that may require local reviews.
 
@@ -143,15 +147,15 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | --- | --- |
 | `closed` | Request a session using `outlook_open`. |
 | `approval_required` | Wait for the owner to choose access locally. |
-| `sign_in`, `outside_outlook` | Check the sign-in window for an organization-specific redirect. |
-| `outside_mail`, `unconfirmed`, `mail_not_ready` | Open a mail folder and wait for the list. |
+| `sign_in` | Complete Microsoft sign-in in the dedicated window. |
+| `outside_outlook`, `outside_mail`, `unconfirmed`, `mail_not_ready` | Wait for reconnect. If it stalls, use **Open Chrome…** in the menu and check the sign-in flow. |
 | `access_denied` | Respect the selected scope. Only the owner can change permissions. |
 | `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
 | `chat_confirmation_required` | Ask in chat and wait for the user's answer. |
 | `invalid_confirmation` | Discard the old question and answer. Never transfer an answer to another operation. |
 | `busy` | The queue is full. Wait for a slot. Keep related searches, lists and reads sequential because they share the same view. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
-| `search_unavailable`, `search_unconfirmed` | Restore Outlook from the Dock. Exit search to return to the folder or verify results manually before listing headers. |
+| `search_unavailable`, `search_unconfirmed` | The shared view may have changed. Check the current headers before relying on search results. |
 | `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
 
 The separate `smoke` and `probe` commands contact Microsoft. The first checks sign-in reachability. The second waits up to ten minutes for manual sign-in and two matching observations of a nonempty view. Neither runs in the test suite.
@@ -161,8 +165,9 @@ The separate `smoke` and `probe` commands contact Microsoft. The first checks si
 ```sh
 scripts/check       # Rust, Swift, app build and offline Chrome
 scripts/check 5     # Five full passes
-# Exercise real window minimization with offline fictional mail
-OUTLOOK_TEST_WINDOW=1 ./cargo-local test --locked --release sign_in_minimizes -- --ignored
+# Optional macOS window tests with dedicated offline profiles and fictional mail
+scripts/test-menu
+OUTLOOK_TEST_WINDOW=1 ./cargo-local test --locked --release -- --ignored --test-threads=1 shared_login_hides dedicated_profile_survives sign_in_minimizes
 cargo audit --deny warnings
 ```
 

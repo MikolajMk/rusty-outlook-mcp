@@ -47,12 +47,50 @@ struct MenuTests {
             dict.merge(fields) { _, new in new }
             return try decoder.decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: dict))
         }
+        // The optional Rust GUI test owns a disposable offline Chrome child.
+        // Exercise the real AppKit behavior with the same parent check as the menu.
+        if CommandLine.arguments.count == 3, CommandLine.arguments[1] == "--login-window",
+           let pid = Int32(CommandLine.arguments[2]) {
+            var window = LoginWindow()
+            let ready = try changing(["chrome_pid": pid, "pid": getppid(), "background": false])
+            let challenge = try changing(["chrome_pid": pid, "pid": getppid(), "background": false, "state": "sign_in"])
+            let unrelated = try changing(["chrome_pid": pid, "pid": getpid(), "background": false])
+            func expectHidden(_ expected: Bool, line: Int = #line) async throws {
+                try await Task.sleep(for: .milliseconds(700))
+                for _ in 0..<30 {
+                    if NSRunningApplication(processIdentifier: pid)?.isHidden == expected { return }
+                    try await Task.sleep(for: .milliseconds(100))
+                }
+                let result = "Unexpected Chrome visibility at line \(line), expected hidden=\(expected)\n"
+                FileHandle.standardError.write(Data(result.utf8))
+                exit(1)
+            }
+            window.update(unrelated)
+            try await Task.sleep(for: .milliseconds(300))
+            try await expectHidden(false)
+            window.update(ready)
+            try await expectHidden(true)
+            window.update(challenge)
+            try await expectHidden(false)
+            window.update(ready)
+            try await expectHidden(true)
+            print("Dedicated login window hidden, revealed and hidden again")
+            return
+        }
         let local = try changing(["pid": 43, "shared": NSNull()])
         let closed = try changing(["phase": "closed", "state": NSNull(), "history": []])
         let requested = try changing(["phase": "requested", "state": NSNull()])
         let full = try changing(["policy": "full"])
         let saved = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true])
         let signIn = try changing(["state": "sign_in"])
+        let reconnecting = try changing(["background": true, "state": NSNull(), "can_show": false])
+        let stalled = try changing(["background": true, "state": "unconfirmed", "can_show": true])
+        let interactive = try changing(["background": false, "chrome_pid": 12345])
+        precondition(reconnecting.status == "Reconnecting…" && !reconnecting.signedIn)
+        precondition(stalled.canShow == true && stalled.status == "Sign-in may be needed")
+        precondition(interactive.chromePid == 12345 && interactive.signedIn)
+        let silent = try changing(["background": true, "can_show": false])
+        precondition(silent.status == "Signed in" && silent.chromePid == nil)
         let removing = try changing(["phase": "signing_out", "state": NSNull(), "saved_profile": true])
         let failed = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true, "error": "sign_out_failed"])
         precondition(saved.canSignOut && !saved.signedIn && saved.status == "Profile saved")
@@ -63,13 +101,15 @@ struct MenuTests {
         let command = try JSONEncoder().encode(Command(action: .signOut, revision: session.revision))
         let wire = try JSONSerialization.jsonObject(with: command) as! [String: String]
         precondition(wire == ["action": "sign_out", "revision": "fixture"])
-        for state in ["saved", "signin", "signingout", "failed", "offline", "closed", "requested", "active", "full",
+        for state in ["saved", "signin", "reconnecting", "stalled", "signingout", "failed", "offline", "closed", "requested", "active", "full",
                       "permissions", "activity", "empty", "multiple", "setup", "stdio", "private", "dark"] {
             model.peers = [session]
             model.follow(42)
             switch state {
             case "saved": model.peers = [saved]
             case "signin": model.peers = [signIn]
+            case "reconnecting": model.peers = [reconnecting]
+            case "stalled": model.peers = [stalled]
             case "signingout": model.peers = [removing]
             case "failed": model.peers = [failed]
             case "offline": model.peers = []

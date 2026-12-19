@@ -392,8 +392,8 @@ fn dedicated_profile_survives_restart_but_forget_clears_local_site_data() {
     let home = tempfile::tempdir().unwrap();
     let fixture = home.path().join("offline.html");
     std::fs::write(&fixture, "<!doctype html><title>Local fixture</title>").unwrap();
-    let launch = |profile: &crate::profile::Profile| {
-        let chrome = Chrome::saved(profile, true).unwrap();
+    let launch = |profile: &crate::profile::Profile, window| {
+        let chrome = Chrome::saved(profile, window, true).unwrap();
         let mut b = Browser::attach(chrome).unwrap();
         b.chrome
             .call(
@@ -414,7 +414,12 @@ fn dedicated_profile_survives_restart_but_forget_clears_local_site_data() {
     let get = "function(){return localStorage.getItem('outlook-mcp-offline-fixture')}";
     {
         let profile = crate::profile::Profile::acquire(home.path()).unwrap();
-        let mut b = launch(&profile);
+        let window = if std::env::var_os("OUTLOOK_TEST_WINDOW").is_some() {
+            Window::Interactive
+        } else {
+            Window::Headless
+        };
+        let mut b = launch(&profile, window);
         assert!(b.evaluate(get, Value::Null).unwrap().is_null());
         b.evaluate(
             "function(){localStorage.setItem('outlook-mcp-offline-fixture','saved');return true}",
@@ -424,12 +429,79 @@ fn dedicated_profile_survives_restart_but_forget_clears_local_site_data() {
     }
     let profile = crate::profile::Profile::acquire(home.path()).unwrap();
     {
-        let mut b = launch(&profile);
+        let mut b = launch(&profile, Window::Headless);
+        assert!(b.window_pid().is_none());
         assert_eq!(b.evaluate(get, Value::Null).unwrap(), "saved");
     }
     profile.forget().unwrap();
-    let mut b = launch(&profile);
+    let mut b = launch(&profile, Window::Headless);
     assert!(b.evaluate(get, Value::Null).unwrap().is_null());
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn shared_login_hides_the_dedicated_window_and_resumes_headless() {
+    let home = tempfile::tempdir().unwrap();
+    let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+    let gui = std::env::var_os("OUTLOOK_TEST_WINDOW").is_some();
+    let menu = crate::menu::Controller::shared();
+    for saved in [false, true] {
+        menu.profile_present(profile.exists().unwrap());
+        assert!(menu.test_command("start", Some(crate::menu::Policy::Restricted)));
+        let window = menu.starting_window().unwrap();
+        assert_eq!(window == Window::Headless, saved);
+        if !saved && !gui {
+            profile.prepare().unwrap();
+            menu.closed(None);
+            continue;
+        }
+        let mut b = Browser::attach(Chrome::saved(&profile, window, true).unwrap()).unwrap();
+        b.set_document(DEMO).unwrap();
+        b.demo = true;
+        menu.running(b.window_pid());
+        let status = b.status().unwrap();
+        b.follow_login(&status.state, false);
+        menu.update(Some(status));
+        assert_eq!(menu.status()["state"], "mail_list");
+        if saved {
+            assert!(b.window_pid().is_none());
+            assert_eq!(
+                b.evaluate("function(){return window.innerWidth >= 1200}", Value::Null)
+                    .unwrap(),
+                true
+            );
+        } else {
+            assert!(!b.chrome.minimized().unwrap());
+            let helper = std::process::Command::new("target/menu-tests")
+                .arg("--login-window")
+                .arg(b.window_pid().unwrap().to_string())
+                .status()
+                .unwrap();
+            assert!(helper.success());
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert_eq!(
+                b.evaluate("function(){return document.hidden}", Value::Null)
+                    .unwrap(),
+                true
+            );
+        }
+        let page = b
+            .data(Request::Search {
+                query: "Friday".into(),
+                limit: 1,
+            })
+            .unwrap();
+        assert_eq!(page["headers"][0]["sender"], "Sam Example");
+        let id = page["headers"][0]["id"].as_str().unwrap().to_owned();
+        let body = b
+            .data(Request::Read {
+                id,
+                max_chars: 1000,
+            })
+            .unwrap();
+        assert!(body["message"]["text"].as_str().unwrap().contains("Friday"));
+        menu.closed(None);
+    }
 }
 
 #[test]
@@ -441,12 +513,12 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
     let mut b = Browser::blank(!gui, true).unwrap();
     b.set_document(DEMO).unwrap();
     b.demo = true;
-    b.follow_login(&State::SignIn);
-    b.follow_login(&State::Unconfirmed);
+    b.follow_login(&State::SignIn, true);
+    b.follow_login(&State::Unconfirmed, true);
     assert!(!b.mail_ready);
     let status = b.status().unwrap();
     assert_eq!(status.state, State::MailList);
-    b.follow_login(&status.state);
+    b.follow_login(&status.state, true);
     assert!(b.mail_ready);
     if gui {
         std::thread::sleep(std::time::Duration::from_secs(1));
@@ -485,7 +557,7 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
         assert!(b.chrome.minimized().unwrap());
         b.chrome.set_minimized(false).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(650));
-        b.follow_login(&State::MailList);
+        b.follow_login(&State::MailList, true);
         assert!(
             !b.chrome.minimized().unwrap(),
             "respect a manually restored window"
@@ -493,7 +565,7 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
         b.chrome.set_minimized(true).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
-    b.follow_login(&State::SignIn);
+    b.follow_login(&State::SignIn, true);
     assert!(!b.mail_ready);
     if gui {
         std::thread::sleep(std::time::Duration::from_millis(650));

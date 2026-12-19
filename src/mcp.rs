@@ -62,14 +62,14 @@ fn catalog(mode: Mode) -> Vec<Tool> {
     let mut tools = vec![
         tool(
             "outlook_status",
-            "Check the isolated window, current owner grant and rendered row count. Never launches a browser. Counts are not mailbox totals.",
+            "Check the isolated Outlook session, current owner grant and rendered row count. Never launches a browser. Counts are not mailbox totals.",
             true,
             json!({}),
             &[],
         ),
         tool(
             "outlook_open",
-            "Start an isolated window when the user requests Outlook access. The owner chooses permissions and signs in locally. Returns existing status if already open.",
+            "Request an isolated Outlook session when the user asks for access. The owner connects in the local menu. A saved profile can resume in the background. Returns existing status if already open.",
             false,
             json!({}),
             &[],
