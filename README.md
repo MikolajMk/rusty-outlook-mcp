@@ -156,7 +156,15 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `busy` | The queue is full. Wait for a slot. Keep related searches, lists and reads sequential because they share the same view. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
 | `search_unavailable`, `search_unconfirmed` | The shared view may have changed. Check the current headers before relying on search results. |
-| `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
+| `reading_pane_unconfirmed` | Check the `reason` below. Outlook may already have marked the message as read. Do not retry automatically. |
+
+If a read fails, the client can report the fixed `reason` without including a subject, sender, message ID or mail content.
+
+- `row_changed`, `selection_unconfirmed` or `binding_mismatch` means the selected row or the pane could not be tied to the approved message.
+- `missing_body` or `multiple_bodies` means Outlook did not show one identifiable message. Check the reading pane layout or collapse other messages in the conversation.
+- `stale_body`, `busy`, `empty_body` or `unstable_body` means the previous message was still present or the new text did not finish loading reliably.
+
+The server waits after a single click. A new read in Restricted mode needs a fresh list and fresh approval.
 
 The separate `smoke` and `probe` commands contact Microsoft. The first checks sign-in reachability. The second waits up to ten minutes for manual sign-in and two matching observations of a nonempty view. Neither runs in the test suite.
 

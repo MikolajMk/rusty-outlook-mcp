@@ -185,7 +185,15 @@ fn stale_results_and_stale_reading_pane_are_never_returned() {
         .unwrap();
     assert_eq!(
         b.data(Request::Read { id, max_chars: 100 }),
-        Err(Failure::ReadingPaneUnconfirmed)
+        Err(Failure::ReadingPaneUnconfirmed(PaneIssue::StaleBody))
+    );
+    // The failed click left aria-selected=true on the wrong content. A
+    // second approval for a new snapshot cannot legitimize that stale body.
+    let page = b.headers("list", 1, None).unwrap();
+    let id = page["headers"][0]["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        b.data(Request::Read { id, max_chars: 100 }),
+        Err(Failure::ReadingPaneUnconfirmed(PaneIssue::StaleBody))
     );
 }
 
@@ -332,10 +340,39 @@ fn hidden_content_attributes_links_and_codes_do_not_cross_the_review_boundary() 
 #[ignore = "offline Chrome"]
 fn changed_or_ambiguous_panes_never_reach_the_agent() {
     let mut b = Browser::start(Mode::Demo, true).unwrap();
-    for modification in [
-        "document.querySelector('main').append(document.querySelector('main div').cloneNode(true))",
-        "document.querySelector('main div').dataset.convid='wrong'",
-        "row.querySelector('.TtcXM').textContent='substituted'",
+    for (modification, issue) in [
+        (
+            "document.querySelector('main').append(document.querySelector('main div').cloneNode(true))",
+            PaneIssue::MultipleBodies,
+        ),
+        (
+            "document.querySelector('main div').dataset.convid='wrong'",
+            PaneIssue::BindingMismatch,
+        ),
+        (
+            "row.querySelector('.TtcXM').textContent='substituted'",
+            PaneIssue::RowChanged,
+        ),
+        (
+            "row.replaceWith(row.cloneNode(true), row.cloneNode(true))",
+            PaneIssue::RowChanged,
+        ),
+        (
+            "document.querySelector('main div').innerHTML='<div role=document>A</div><div role=document>B</div>'",
+            PaneIssue::MultipleBodies,
+        ),
+        (
+            "row.setAttribute('aria-selected','false')",
+            PaneIssue::SelectionUnconfirmed,
+        ),
+        (
+            "document.querySelector('main').replaceChildren()",
+            PaneIssue::MissingBody,
+        ),
+        (
+            "document.querySelector('main div').setAttribute('aria-busy','true')",
+            PaneIssue::Busy,
+        ),
     ] {
         b.chrome
             .call(
@@ -356,7 +393,7 @@ fn changed_or_ambiguous_panes_never_reach_the_agent() {
                 assert!(matches!(r, Review::Open { .. }));
                 Ok(())
             }),
-            Err(Failure::ReadingPaneUnconfirmed)
+            Err(Failure::ReadingPaneUnconfirmed(issue))
         );
     }
 }
@@ -671,4 +708,115 @@ fn confirms_localized_search_controls_without_headings_and_ignores_mail_lookalik
     .unwrap();
     let page = b.headers("search", 10, Some("Friday".to_owned())).unwrap();
     assert_eq!(page["headers"][0]["sender"], "Sam Example");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn reading_pane_survives_a_remounted_row_and_delayed_localized_body() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for lang in ["Message body", "Treść wiadomości"] {
+        b.chrome.call("Runtime.evaluate", json!({"expression":format!(r#"
+            render('');
+            {{
+              document.querySelector('main').id='ReadingPaneContainerId';
+              document.querySelector('main').innerHTML='<div role="document">Previous message</div>';
+              const row=document.querySelector('[role=option]');
+              row.children[0].textContent='no-reply';
+              row.dataset.itemid='approved-mail';
+              const unrelated=document.createElement('div');
+              unrelated.setAttribute('role','document');
+              unrelated.textContent='Other application region';
+              document.body.append(unrelated);
+              window.clicks=0;
+              row.onclick=()=>{{
+                window.clicks++;
+                const replacement=row.cloneNode(true);
+                replacement.setAttribute('aria-selected','true');
+                row.replaceWith(replacement);
+                const pane=document.querySelector('main');
+                pane.setAttribute('aria-busy','true');
+                setTimeout(()=>{{
+                  pane.innerHTML='<header>Notification service</header><div data-itemid="approved-mail" aria-label="{lang}">Loading</div>';
+                }},80);
+                setTimeout(()=>{{
+                  pane.lastElementChild.textContent='Approved notification';
+                  pane.removeAttribute('aria-busy');
+                }},240);
+              }};
+            }}
+        "#)})).unwrap();
+        let data = b.headers("list", 1, None).unwrap();
+        assert_eq!(data["headers"][0]["sender"], "no-reply");
+        let id = data["headers"][0]["id"].as_str().unwrap().into();
+        let body = b
+            .reviewed_data(Request::Read { id, max_chars: 100 }, |_| Ok(()))
+            .unwrap();
+        assert_eq!(body["message"]["text"], "Approved notification");
+        assert_eq!(body["message"]["opened"], true);
+        let clicks = b
+            .chrome
+            .call("Runtime.evaluate", json!({"expression":"window.clicks"}))
+            .unwrap();
+        assert_eq!(clicks["result"]["value"], 1);
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn reading_pane_accepts_a_reused_bound_container_only_after_replacement() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.chrome
+        .call(
+            "Runtime.evaluate",
+            json!({"expression":r#"{
+        const row = document.querySelector('[role=option]');
+        row.dataset.itemid='approved';
+        row.children[0].remove();
+        const container=document.querySelector('main');
+        container.innerHTML='<div role="document" data-itemid="old">Wrong message</div>';
+        const body=container.firstChild;
+        row.onclick=()=>{
+            row.setAttribute('aria-selected','true');
+            body.dataset.itemid='approved';
+            setTimeout(()=>{body.textContent='Correct message'},250);
+        };
+    }"#}),
+        )
+        .unwrap();
+    let data = b.headers("list", 1, None).unwrap();
+    assert!(data["headers"][0]["sender"].is_null());
+    let id = data["headers"][0]["id"].as_str().unwrap().into();
+    let body = b.data(Request::Read { id, max_chars: 100 }).unwrap();
+    assert_eq!(body["message"]["text"], "Correct message");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn reading_pane_rejects_substituted_messages_in_the_same_conversation() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.chrome
+        .call(
+            "Runtime.evaluate",
+            json!({"expression":r#"{
+        const row = document.querySelector('[role=option]');
+        row.dataset.itemid='approved';
+        row.onclick=()=>{
+            row.setAttribute('aria-selected','true');
+            const pane=document.querySelector('main');
+            pane.dataset.convid=row.dataset.convid;
+            pane.innerHTML='<div role="document" data-itemid="different">PRIVATE</div>';
+        };
+    }"#}),
+        )
+        .unwrap();
+    let page = b.headers("list", 1, None).unwrap();
+    let id = page["headers"][0]["id"].as_str().unwrap().to_owned();
+    let result = b.reviewed_data(Request::Read { id, max_chars: 100 }, |review| {
+        assert!(matches!(review, Review::Open { .. }));
+        Ok(())
+    });
+    assert_eq!(
+        result,
+        Err(Failure::ReadingPaneUnconfirmed(PaneIssue::BindingMismatch))
+    );
 }

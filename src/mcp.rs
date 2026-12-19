@@ -159,12 +159,39 @@ impl ServerHandler for Outlook {
         };
         Ok(match result {
             Ok(data) => CallToolResult::structured(data),
-            Err(code) => {
-                CallToolResult::structured_error(json!({"code":code,"detail":code.detail()}))
-            }
+            Err(error) => CallToolResult::structured_error(error_payload(error)),
         }
         .into())
     }
+}
+
+fn error_payload(error: Failure) -> Value {
+    match error {
+        Failure::ReadingPaneUnconfirmed(reason) => json!({
+            "code":"reading_pane_unconfirmed", "reason":reason, "detail":error.detail()
+        }),
+        _ => json!({"code":error,"detail":error.detail()}),
+    }
+}
+
+#[test]
+fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
+    use crate::browser::PaneIssue;
+    let error = Failure::ReadingPaneUnconfirmed(PaneIssue::BindingMismatch);
+    let payload = error_payload(error);
+    assert_eq!(
+        payload,
+        json!({
+            "code":"reading_pane_unconfirmed", "reason":"binding_mismatch", "detail":error.detail()
+        })
+    );
+    assert!(
+        serde_json::from_value::<Failure>(
+            json!({"reading_pane_unconfirmed":"private message text"})
+        )
+        .is_err()
+    );
+    assert_eq!(error_payload(Failure::StaleId)["code"], "stale_id");
 }
 
 pub fn serve(mode: Mode) -> io::Result<()> {

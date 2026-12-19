@@ -94,6 +94,22 @@ struct Body {
     scope: String,
 }
 
+// Only these fixed diagnostics may leave Chrome on an unconfirmed read.
+// In particular no Outlook identifiers, DOM fragments or headers are returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PaneIssue {
+    RowChanged,
+    SelectionUnconfirmed,
+    MissingBody,
+    MultipleBodies,
+    BindingMismatch,
+    StaleBody,
+    Busy,
+    EmptyBody,
+    UnstableBody,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Failure {
@@ -116,7 +132,7 @@ pub enum Failure {
     StaleId,
     SearchUnavailable,
     SearchUnconfirmed,
-    ReadingPaneUnconfirmed,
+    ReadingPaneUnconfirmed(PaneIssue),
     Busy,
     Cancelled,
 }
@@ -149,8 +165,8 @@ impl Failure {
             Self::SearchUnavailable => {
                 "Search unavailable in this view. Check outlook_status before listing headers."
             }
-            Self::ReadingPaneUnconfirmed => {
-                "The reading pane could not be matched. The mail may have been marked as read."
+            Self::ReadingPaneUnconfirmed(_) => {
+                "The reading pane could not be matched. The mail may have been marked as read. Do not retry automatically."
             }
             Self::NetworkError => "Check the network and the Outlook MCP menu.",
             Self::Busy => "Wait for the current operation to finish.",
@@ -419,7 +435,7 @@ impl Browser {
                 }
                 let safe = clean(&body.text, usize::from(max_chars), true);
                 if safe.value.trim().is_empty() {
-                    return Err(Failure::ReadingPaneUnconfirmed);
+                    return Err(Failure::ReadingPaneUnconfirmed(PaneIssue::EmptyBody));
                 }
                 body.text = safe.value;
                 body.truncated |= safe.truncated;

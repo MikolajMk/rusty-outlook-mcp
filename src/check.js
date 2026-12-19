@@ -19,8 +19,12 @@ async function inspect(request, demo) {
   const visible = el => el && el.getClientRects().length > 0 &&
     !el.closest('[hidden],[aria-hidden=true i],[inert]') &&
     el.checkVisibility({opacityProperty:true, visibilityProperty:true, contentVisibilityAuto:true});
+  const readingPane = '#ReadingPaneContainerId,[data-app-section="ReadingPane"],[data-testid=reading-pane]';
+  const documentBody = '[role=document],[data-testid=message-body]';
+  const bodyLabel = '[aria-label="Message body" i],[aria-label="Treść wiadomości" i]';
+  const bodySelector = documentBody + ',' + bodyLabel;
   const shell = el => visible(el) && !el.closest(
-    '[role=document],[contenteditable=true],[role=dialog],form,[data-testid=message-body]');
+    bodySelector + ',[contenteditable=true],[role=dialog],form');
   const find = selector => [...document.querySelectorAll(selector)].find(shell);
   const search = () => find('#topSearchInput, [role=search] input, input[role=searchbox], ' +
     'input[role=combobox][aria-label*="Search" i], input[role=combobox][aria-label*="Szuk" i]');
@@ -103,7 +107,10 @@ async function inspect(request, demo) {
     const headers = items.slice(0, limit).map((row, i) => {
       const fields = header(row);
       const ref = key(row) && (fields.subject || fields.sender) ? batch + '-' + i : null;
-      if (ref) handles.set(ref, { row, key: key(row), path: location.href, fields, created: performance.now() });
+      if (ref) handles.set(ref, {
+        row, convid: row.dataset.convid, itemid: row.dataset.itemid,
+        path: location.href, fields, created: performance.now()
+      });
       return { id: ref, ...fields };
     });
     return { headers, more_rendered: items.length > limit };
@@ -199,35 +206,90 @@ async function inspect(request, demo) {
   }
   if (action !== 'read' && action !== 'describe') return fail('unsupported');
   const item = handles.get(id);
+  const matchesKey = row => row.dataset.convid === item.convid && row.dataset.itemid === item.itemid;
+  const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
   const current = () => item && performance.now() - item.created < 120000 &&
     item.path === location.href && rows().includes(item.row) &&
-    key(item.row) === item.key && JSON.stringify(header(item.row)) === JSON.stringify(item.fields);
+    matchesKey(item.row) && matchesHeader(item.row);
   if (!current()) return fail('stale_id');
   if (action === 'describe') return { id, ...item.fields };
   handles.clear();
   globalThis.outlookSearch = undefined;
-  const selected = () => item.row.getAttribute('aria-selected') === 'true';
-  const pane = '[role=document], [data-testid=message-body]';
-  const bodies = () => [...document.querySelectorAll(pane)]
-    .filter(el => visible(el) && !el.parentElement?.closest(pane) &&
-      !el.closest('[contenteditable=true],[role=dialog],[role=listbox],form'));
-  const opening = !selected();
-  const oldBodies = bodies();
-  if (opening) item.row.click();
+  const selected = row => row.getAttribute('aria-selected') === 'true';
+  const opening = !selected(item.row);
+  const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form';
+  const paneRoots = () => [...document.querySelectorAll(readingPane)]
+    .filter(el => !el.closest(bodySelector + ',' + excluded) && !el.parentElement?.closest(readingPane));
+  const bodies = root => [...root.querySelectorAll(bodySelector)]
+    .filter(el => visible(el) && !el.parentElement?.closest(bodySelector) &&
+      !el.closest(excluded) && (root !== document || el.matches(documentBody)));
+
+  // Remember node identities only. A failed click can leave the row selected
+  // over the previous message, even after the client obtains a fresh list.
+  const stale = globalThis.outlookStaleBodies ??= new WeakMap();
+  const visitTextNodes = (root, visit) => {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let count = 0, node; (node = walker.nextNode());)
+      if (++count > 16000 || !visit(node)) return false;
+    return true;
+  };
+  if (opening) {
+    for (const old of document.querySelectorAll(bodySelector)) {
+      if (old.parentElement?.closest(bodySelector) || old.closest(excluded)) continue;
+      const nodes = new WeakSet();
+      const captured = visitTextNodes(old, node => nodes.add(node));
+      stale.set(old, captured ? nodes : null);
+    }
+    item.row.click();
+  }
+  let reason = 'missing_body';
+  let candidate;
+  const pending = cause => { reason = cause; candidate = undefined; return null; };
   const body = await wait(() => {
-    if (!selected() || !item.row.isConnected || !shell(item.row) || key(item.row) !== item.key ||
-        JSON.stringify(header(item.row)) !== JSON.stringify(item.fields) ||
-        rows().some(other => other !== item.row && other.getAttribute('aria-selected') === 'true')) return null;
-    const candidates = bodies();
-    if (candidates.length !== 1) return null;
+    // A virtual list may remount the clicked row. Only rebind *after* the
+    // authorized click, to a unique row with both original keys and all fields.
+    const list = rows();
+    const matching = list.filter(matchesKey);
+    const row = matching[0];
+    if (matching.length !== 1 || (row !== item.row && (!opening || item.row.isConnected)) ||
+        !matchesHeader(row)) return pending('row_changed');
+    if (!selected(row) || list.filter(selected).length !== 1) return pending('selection_unconfirmed');
+    const roots = paneRoots();
+    const active = roots.filter(visible);
+    if (active.length > 1) return pending('multiple_bodies');
+    if (roots.length && !active.length) return pending('missing_body');
+    const candidates = bodies(active[0] || document);
+    if (!candidates.length) return pending('missing_body');
+    if (candidates.length !== 1) return pending('multiple_bodies');
     const last = candidates[0];
-    const owner = item.row.dataset.convid ? 'data-convid' : 'data-itemid';
-    const binding = last.closest('[' + owner + ']');
-    if (binding && binding.getAttribute(owner) !== item.key) return null;
-    if (!last || (opening && oldBodies.includes(last)) || last.closest('[aria-busy=true]')) return null;
-    return plain(last, max_chars + 513);
+    if ([...last.querySelectorAll(bodySelector)].filter(visible).length > 1)
+      return pending('multiple_bodies');
+    if (last.closest('[aria-busy=true]')) return pending('busy');
+    let bound = false;
+    for (const field of ['itemid', 'convid']) {
+      if (!item[field]) continue;
+      const owner = last.closest('[data-' + field + ']');
+      if (!owner) continue;
+      if (owner.dataset[field] !== item[field]) return pending('binding_mismatch');
+      if (field === 'itemid' || !item.itemid) bound = true;
+    }
+    // Reusing a container is safe only with an explicit identity binding
+    // and a replacement of the previous contents. An attribute change alone
+    // cannot prove that the old message has finished leaving the pane.
+    const previous = stale.get(last);
+    if (previous !== undefined && (!bound || !previous || !visitTextNodes(last, node => !previous.has(node))))
+      return pending('stale_body');
+    const text = plain(last, max_chars + 513);
+    if (!text) return pending('empty_body');
+    if (candidate?.row === row && candidate.body === last && candidate.text === text) {
+      stale.delete(last);
+      return text;
+    }
+    reason = 'unstable_body';
+    candidate = { row, body: last, text };
+    return null;
   });
-  if (!body) return fail('reading_pane_unconfirmed');
+  if (!body) return fail({reading_pane_unconfirmed: reason});
   const points = Array.from(body);
   return { text: points.slice(0, max_chars + 512).join(''), truncated: points.length > max_chars + 512,
            opened: opening, scope: 'last_visible_message' };
