@@ -28,20 +28,80 @@ async function inspect(request, demo) {
   const find = selector => [...document.querySelectorAll(selector)].find(shell);
   const search = () => find('#topSearchInput, [role=search] input, input[role=searchbox], ' +
     'input[role=combobox][aria-label*="Search" i], input[role=combobox][aria-label*="Szuk" i]');
-  const folders = !!find('[role=tree] [role=treeitem], [data-folderid], [data-folder-id]');
+  const folders = () => !!find('[role=tree] [role=treeitem], [data-folderid], [data-folder-id]');
   const rowSelector = '[role=option][data-convid], [role=option][data-itemid], ' +
     '[role=listbox] [data-focusable-row][role=option]';
   const rows = () => [...document.querySelectorAll(rowSelector)].filter(el =>
     shell(el) && !el.closest('[role=search],[role=combobox]') &&
     (el.closest('[role=listbox],#MailList') || el.hasAttribute('data-focusable-row')));
-  const list = rows().length > 0 || !!find('[role=listbox][aria-label="Message list" i], ' +
-    '[role=listbox][aria-label*="Lista wiadomości" i], #MailList');
-  const ready = list && (!!search() || folders);
-  if (action === 'status') return {
-    state: ready ? 'mail_list' : 'unconfirmed', search: !!search(), folders, list,
-    rendered_rows: rows().length
+  const capture = items => items.map(row => ({row, key: key(row)}));
+  const same = (snapshot, items) => snapshot.length === items.length &&
+    items.every((row, i) => row === snapshot[i].row && key(row) === snapshot[i].key);
+  const outsideMail = el => shell(el) && !el.closest('[role=option],[role=document],[data-testid=preview],' + readingPane);
+  const emptyResult = (folder = false) => [...document.querySelectorAll('[role=status],h2,h3,[data-testid=no-results],span')]
+    .find(el => {
+      if (el.childElementCount !== 0 || !outsideMail(el)) return false;
+      const text = el.innerText.trim();
+      return /^(no results( found)?|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(text) ||
+        (folder && /^(this folder is empty|nothing in here|no messages|ten folder jest pusty|brak wiadomości)[.!]?$/i.test(text));
+    });
+  const results = () => /\/(?:mail|owa)\/(?:[^/]+\/)?search(?:\/|$)/i.test(location.pathname) ||
+    [...document.querySelectorAll('[role=heading],h1,h2,h3,[role=listbox][aria-label],button[aria-label],[role=button][aria-label]')]
+      .some(el => {
+        if (!outsideMail(el)) return false;
+        if (el.matches('button,[role=button]'))
+          return /^(exit search|close search|zakończ wyszukiwanie|zamknij wyszukiwanie)$/i.test(el.getAttribute('aria-label')?.trim());
+        const label = el.matches('[role=listbox]') ? el.getAttribute('aria-label') : el.innerText;
+        return /^(?:(?:top |all |search )?results|(?:najlepsze |wszystkie )?wyniki(?: wyszukiwania)?)(?:$|[\s:(])/i.test(label.trim());
+      });
+  const busy = () => !!find('[aria-busy=true]');
+  const controls = selector => [...document.querySelectorAll(selector)].filter(el =>
+    outsideMail(el) && !el.closest('[role=listbox],[role=menu],a[href],[role=link]'));
+  const label = el => (el.getAttribute('aria-label') || el.innerText || '').trim().toLowerCase();
+  const tabName = el => {
+    const name = label(el);
+    if (/^(focused|priorytetowe)$/.test(name)) return 'focused';
+    if (/^(other|inne)$/.test(name)) return 'other';
+    return null;
   };
-  if (!ready) return fail('mail_not_ready');
+  // Only an unambiguous Focused/Other pair in the same tab strip can be used.
+  const inboxTabs = () => {
+    const tabs = controls('[role=tablist] [role=tab]').filter(tabName);
+    if (tabs.length !== 2 || tabName(tabs[0]) === tabName(tabs[1]) ||
+        tabs[0].closest('[role=tablist]') !== tabs[1].closest('[role=tablist]')) return [];
+    return tabs;
+  };
+  const folderName = el => {
+    const name = label(el).replace(/[\s,()]+\d+[\s,()]*(?:unread(?: items?)?|nieprzeczytane|nieprzeczytanych)?$/i,'').trim();
+    if (['inbox','skrzynka odbiorcza','odebrane'].includes(name)) return 'inbox';
+    if (['sent items','sent','elementy wysłane','wysłane'].includes(name)) return 'sent';
+    if (['archive','archiwum'].includes(name)) return 'archive';
+    return 'unknown';
+  };
+  const folderItems = () => controls('[role=tree] [role=treeitem]');
+  const currentView = () => {
+    const search_active = results();
+    if (search_active) return { folder:'unknown', tab:'unknown', search_active };
+    const part = location.pathname.match(/^\/(?:mail|owa)\/(?:[^/]+\/)?(inbox|sentitems|archive)(?:\/|$)/i)?.[1]?.toLowerCase();
+    const route = part === 'sentitems' ? 'sent' : part;
+    const selected = folderItems().filter(el => el.getAttribute('aria-selected') === 'true');
+    const known = new Set(selected.map(folderName).filter(name => name !== 'unknown'));
+    if (route) known.add(route);
+    const folder = known.size === 1 ? [...known][0] : 'unknown';
+    const tabs = folder === 'inbox' ? inboxTabs().filter(el => el.getAttribute('aria-selected') === 'true') : [];
+    return {folder, tab:tabs.length === 1 ? tabName(tabs[0]) : 'unknown', search_active};
+  };
+  const observe = () => {
+    const rendered_rows = rows().length;
+    const list = rendered_rows > 0 || !!find('[role=listbox][aria-label="Message list" i], ' +
+      '[role=listbox][aria-label*="Lista wiadomości" i], #MailList');
+    const hasSearch = !!search();
+    const hasFolders = folders();
+    return {state:list && (hasSearch || hasFolders) ? 'mail_list' : 'unconfirmed',
+      search:hasSearch, folders:hasFolders, list, rendered_rows, view:currentView()};
+  };
+  if (action === 'status') return observe();
+  if (observe().state !== 'mail_list' && action !== 'navigate') return fail('mail_not_ready');
 
   const handles = globalThis.outlookHandles ??= new Map();
   // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
@@ -91,29 +151,71 @@ async function inspect(request, demo) {
       [...el.children].every(child => child.matches('span,bdi,b,strong')) && plain(el, 712));
     return candidates.length === 1 ? candidates[0] : null;
   };
+  const dateField = row => [...row.querySelectorAll('[data-testid=date], .qq2gS[title]')]
+    .find(el => visible(el) && !el.closest('[data-testid*=preview i],[data-testid*=snippet i],a,button'));
+  // Parse only complete, unambiguous dates from the painted date control.
+  // Never copy a tooltip, infer a year or parse arbitrary prose with Date.parse.
+  const timestamp = el => {
+    if (!el) return null;
+    const raw = el.getAttribute('datetime') || el.getAttribute('title') || el.innerText || '';
+    if (raw.length > 100) return null;
+    const value = raw.trim().replace(/\s+/g,' ');
+    const iso = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
+    const pl = /^(?:[\p{L}.]+,? )?(\d{1,2})\.(\d{1,2})\.(\d{4}),? (\d{1,2}):(\d{2})$/u.exec(value) ||
+      /^(?:[\p{L}.]+,? )?(\d{1,2}) (\p{L}+) (\d{4})(?: r\.)?,? (\d{1,2}):(\d{2})$/u.exec(value);
+    const us = /^(?:[a-z]+,? )?([a-z]+) (\d{1,2}),? (\d{4})(?: at|,)? (\d{1,2}):(\d{2}) (AM|PM)$/i.exec(value) ||
+      (/^en-US$/i.test(document.documentElement.lang) &&
+      /^(?:[a-z]+,? )?(\d{1,2})\/(\d{1,2})\/(\d{4}),? (\d{1,2}):(\d{2}) (AM|PM)$/i.exec(value));
+    if (!iso && !pl && !us) return null;
+    const parts = iso || pl || us;
+    const y = +(iso ? parts[1] : parts[3]);
+    const month = (us ? parts[1] : parts[2]).toLowerCase();
+    const names = us ? ['january','february','march','april','may','june','july','august','september','october','november','december'] :
+      ['stycznia','lutego','marca','kwietnia','maja','czerwca','lipca','sierpnia','września','października','listopada','grudnia'];
+    const m = +month || 1 + names.findIndex(name => name === month || (us && name.slice(0,3) === month));
+    const d = +(iso ? parts[3] : us ? parts[2] : parts[1]);
+    let h = +parts[4];
+    const min = +parts[5], sec = +(iso?.[6] || 0);
+    if (us) {
+      if (h < 1 || h > 12) return null;
+      h = h % 12 + (us[6].toUpperCase() === 'PM' ? 12 : 0);
+    }
+    if (y < 1000 || m < 1 || m > 12 || d < 1 || d > new Date(Date.UTC(y,m,0)).getUTCDate() ||
+        h > 23 || min > 59 || sec > 59) return null;
+    const local = new Date(Date.UTC(y,m-1,d,h,min,sec)).toISOString().slice(0,19);
+    if (!iso?.[7]) return local;
+    const zoned = new Date(local + iso[7]);
+    return Number.isFinite(zoned.getTime()) ? zoned.toISOString().slice(0,19) + 'Z' : null;
+  };
   const header = row => {
     const subject = row.querySelector(subjectSelector);
     const sender = senderField(row, subject);
-    const date = row.querySelector('[data-testid=date], .qq2gS[title]');
+    const date = dateField(row);
     // Never use the complete row or aria-label: they can include a preview.
     return {
       sender: plain(sender, 712),
       subject: plain(subject, 762),
-      date: plain(date, 612)
+      date: plain(date, 612), date_time: timestamp(date)
     };
   };
-  const snapshot = items => {
+  const snapshot = (items, rendered_rows = items.length) => {
     handles.clear();
-    const headers = items.slice(0, limit).map((row, i) => {
+    const dated = items.map(row => ({row, time:timestamp(dateField(row))}));
+    const sorted = dated.length > 0 && dated.every(({time}) =>
+      time && time.endsWith('Z') === dated[0].time.endsWith('Z'));
+    if (sorted) dated.sort((a,b) => a.time === b.time ? 0 : a.time > b.time ? -1 : 1);
+    const view = currentView();
+    const headers = dated.slice(0, limit).map(({row}, i) => {
       const fields = header(row);
       const ref = key(row) && (fields.subject || fields.sender) ? batch + '-' + i : null;
       if (ref) handles.set(ref, {
         row, convid: row.dataset.convid, itemid: row.dataset.itemid,
-        path: location.href, fields, created: performance.now()
+        path: location.href, view, fields, created: performance.now()
       });
       return { id: ref, ...fields };
     });
-    return { headers, more_rendered: items.length > limit };
+    return {headers, rendered_rows, matched_rows:items.length, view,
+      order:sorted ? 'newest_first' : 'outlook', more_rendered:items.length > limit};
   };
   const wait = async predicate => {
     const deadline = performance.now() + (demo ? 900 : 8000);
@@ -124,36 +226,66 @@ async function inspect(request, demo) {
     } while (performance.now() < deadline);
     return predicate();
   };
+  if (action === 'navigate') {
+    handles.clear();
+    globalThis.outlookSearch = undefined;
+    const target = request.target;
+    const tab = ['focused','other'].includes(target) ? target : null;
+    const folder = tab ? 'inbox' : target;
+    if (!['inbox','sent','archive'].includes(folder)) return fail('navigation_unconfirmed');
+    // Production has already loaded a fixed Outlook folder URL. Only the
+    // offline fixture simulates folder routing with a tree control.
+    if (demo) {
+      const matches = folderItems().filter(el => folderName(el) === folder);
+      if (matches.length !== 1) return fail('navigation_unconfirmed');
+      matches[0].click();
+    }
+    const before = currentView();
+    if (before.search_active || before.folder !== folder) return fail('navigation_unconfirmed');
+    let previous;
+    // Do not schedule a delayed click after the worker's permission check.
+    if (tab && before.tab !== tab) {
+      const control = inboxTabs().find(el => tabName(el) === tab);
+      if (!control || control.matches('[disabled],[aria-disabled=true]') ||
+          control.closest('a,form,[contenteditable=true]')) return fail('navigation_unconfirmed');
+      previous = capture(rows());
+      control.click();
+    }
+    let candidate;
+    const confirmed = await wait(() => {
+      const status = observe();
+      const view = status.view;
+      if (status.state !== 'mail_list' || busy() || view.search_active || view.folder !== folder ||
+          (tab && view.tab !== tab)) {
+        candidate = null;
+        return null;
+      }
+      const current = rows();
+      // A placeholder list can appear well before Outlook fills its rows.
+      if ((previous && same(previous, current)) || (!current.length && !emptyResult(true))) {
+        candidate = null;
+        return null;
+      }
+      if (candidate && same(candidate, current)) return status;
+      candidate = capture(current);
+      return null;
+    });
+    return confirmed || fail('navigation_unconfirmed');
+  }
   if (action === 'list') {
     const needle = query?.toLowerCase();
-    return snapshot(rows().filter(row => {
+    const all = rows();
+    return snapshot(all.filter(row => {
       if (!needle) return true;
       const {sender, subject} = header(row);
       return [sender, subject].some(s => s?.toLowerCase().includes(needle));
-    }));
+    }), all.length);
   }
   if (action === 'search') {
     handles.clear();
     const input = search();
     if (!(input instanceof HTMLInputElement) || !['search','text'].includes(input.type) ||
         input.disabled || input.readOnly) return fail('search_unavailable');
-    const capture = items => items.map(row => ({row, key: key(row)}));
-    const same = (snapshot, items) => snapshot.length === items.length &&
-      items.every((row, i) => row === snapshot[i].row && key(row) === snapshot[i].key);
-    const outsideMail = el => shell(el) && !el.closest('[role=option],[role=document],[data-testid=preview]');
-    const emptyResult = () => [...document.querySelectorAll('[role=status],h2,h3,[data-testid=no-results],span')]
-      .find(el => el.childElementCount === 0 && outsideMail(el) &&
-        /^(no results( found)?|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(el.innerText.trim()));
-    const results = () => /\/(?:mail|owa)\/(?:[^/]+\/)?search(?:\/|$)/i.test(location.pathname) ||
-      [...document.querySelectorAll('[role=heading],h1,h2,h3,[role=listbox][aria-label],button[aria-label],[role=button][aria-label]')]
-        .some(el => {
-          if (!outsideMail(el)) return false;
-          if (el.matches('button,[role=button]'))
-            return /^(exit search|close search|zakończ wyszukiwanie|zamknij wyszukiwanie)$/i.test(el.getAttribute('aria-label')?.trim());
-          const label = el.matches('[role=listbox]') ? el.getAttribute('aria-label') : el.innerText;
-          return /^(?:(?:top |all |search )?results|(?:najlepsze |wszystkie )?wyniki(?: wyszukiwania)?)(?:$|[\s:(])/i.test(label.trim());
-        });
-    const busy = () => !!find('[aria-busy=true]');
     // A user may have typed unsent text or the previous query may have timed out.
     // Reuse a view only when this isolated world confirmed that exact search.
     const previous = globalThis.outlookSearch;
@@ -209,7 +341,8 @@ async function inspect(request, demo) {
   const matchesKey = row => row.dataset.convid === item.convid && row.dataset.itemid === item.itemid;
   const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
   const current = () => item && performance.now() - item.created < 120000 &&
-    item.path === location.href && rows().includes(item.row) &&
+    item.path === location.href && JSON.stringify(item.view) === JSON.stringify(currentView()) &&
+    rows().includes(item.row) &&
     matchesKey(item.row) && matchesHeader(item.row);
   if (!current()) return fail('stale_id');
   if (action === 'describe') return { id, ...item.fields };

@@ -1,16 +1,17 @@
 //! Only fixed operations cross the browser boundary. Never return page URLs,
 //! unexpected fields, exception descriptions or Chrome identifiers to a client.
 use crate::pipe::{Chrome, Window};
-use crate::policy::{Access, Mode, Request, valid_id};
+use crate::policy::{Access, Destination, Mode, Request, valid_id};
 use crate::privacy::clean;
 mod review;
 pub(crate) use review::Review;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::io;
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-const START: &str = "https://outlook.cloud.microsoft/mail/";
+const START: &str = "https://outlook.cloud.microsoft/mail/inbox/";
 const INSPECT: &str = include_str!("check.js");
 const DEMO: &str = include_str!("demo.html");
 const ACCESS: &str = include_str!("access.html");
@@ -37,6 +38,48 @@ pub enum State {
     MailList,
     Unconfirmed,
 }
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Folder {
+    Inbox,
+    Sent,
+    Archive,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum Tab {
+    Focused,
+    Other,
+    Unknown,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct View {
+    folder: Folder,
+    tab: Tab,
+    pub search_active: bool,
+}
+impl View {
+    fn matches(self, target: Destination) -> bool {
+        !self.search_active
+            && match target {
+                Destination::Inbox => self.folder == Folder::Inbox,
+                Destination::Focused => self.folder == Folder::Inbox && self.tab == Tab::Focused,
+                Destination::Other => self.folder == Folder::Inbox && self.tab == Tab::Other,
+                Destination::Sent => self.folder == Folder::Sent,
+                Destination::Archive => self.folder == Folder::Archive,
+            }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HeaderOrder {
+    Outlook,
+    NewestFirst,
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Status {
@@ -49,6 +92,14 @@ pub struct Status {
     pub list: bool,
     #[serde(default)]
     pub rendered_rows: u32,
+    pub view: Option<View>,
+}
+
+impl Status {
+    pub fn can_navigate(&self) -> bool {
+        self.state == State::MailList
+            || (self.state == State::Unconfirmed && self.view.is_some_and(|v| v.search_active))
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -56,6 +107,10 @@ pub struct Status {
 struct Headers {
     headers: Vec<Header>,
     more_rendered: bool,
+    rendered_rows: u32,
+    matched_rows: u32,
+    view: View,
+    order: HeaderOrder,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,9 +119,21 @@ pub(crate) struct Header {
     sender: Option<String>,
     subject: Option<String>,
     date: Option<String>,
+    date_time: Option<String>,
 }
 impl Header {
     fn filter(&mut self) -> Result<bool> {
+        static DATE_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?$")
+                .expect("fixed timestamp pattern")
+        });
+        if self
+            .date_time
+            .as_ref()
+            .is_some_and(|s| !DATE_TIME.is_match(s))
+        {
+            return Err(Failure::InvalidResponse);
+        }
         let mut changed = false;
         for (field, cap) in [
             (&mut self.sender, 200),
@@ -132,6 +199,7 @@ pub enum Failure {
     StaleId,
     SearchUnavailable,
     SearchUnconfirmed,
+    NavigationUnconfirmed,
     ReadingPaneUnconfirmed(PaneIssue),
     Busy,
     Cancelled,
@@ -161,6 +229,9 @@ impl Failure {
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
             Self::SearchUnconfirmed => {
                 "Search not verified. Check outlook_status before listing headers. The shared view may have changed."
+            }
+            Self::NavigationUnconfirmed => {
+                "The requested Outlook view could not be verified. Check outlook_status. Previous message IDs are invalid."
             }
             Self::SearchUnavailable => {
                 "Search unavailable in this view. Check outlook_status before listing headers."
@@ -287,12 +358,21 @@ impl Browser {
         }
     }
     pub fn navigate(&mut self) -> Result<()> {
+        self.load_folder(Destination::Inbox)
+    }
+
+    fn load_folder(&mut self, target: Destination) -> Result<()> {
         if self.demo {
             return Err(Failure::AccessDenied);
         }
+        let url = match target {
+            Destination::Inbox | Destination::Focused | Destination::Other => START,
+            Destination::Sent => "https://outlook.cloud.microsoft/mail/sentitems/",
+            Destination::Archive => "https://outlook.cloud.microsoft/mail/archive/",
+        };
         let nav = self
             .chrome
-            .call("Page.navigate", json!({"url":START}))
+            .call("Page.navigate", json!({"url":url}))
             .map_err(|_| Failure::NetworkError)?;
         if nav.get("errorText").is_some() {
             return Err(Failure::NetworkError);
@@ -335,6 +415,89 @@ impl Browser {
         let raw = self.evaluate(INSPECT, json!({"action":"status"}))?;
         serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)
     }
+
+    // Rotate the isolated world so even failed navigation invalidates the
+    // old snapshots. Each destination is a fixed route in the default mailbox.
+    pub fn change_view(
+        &mut self,
+        target: Destination,
+        active: impl Fn() -> Result<()>,
+    ) -> Result<Status> {
+        active()?;
+        self.world = Uuid::new_v4();
+        let current = self.status()?;
+        if !current.can_navigate() {
+            return Err(match current.state {
+                State::SignIn => Failure::SignIn,
+                State::OutsideOutlook => Failure::OutsideOutlook,
+                _ => Failure::NavigationUnconfirmed,
+            });
+        }
+        self.with_rendering(|browser| browser.navigate_and_verify(target, active))
+    }
+
+    fn document_id(&mut self) -> Result<String> {
+        let tree = self
+            .chrome
+            .call("Page.getFrameTree", json!({}))
+            .map_err(|_| Failure::TabChanged)?;
+        tree["frameTree"]["frame"]["loaderId"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+            .ok_or(Failure::TabChanged)
+    }
+
+    fn navigate_and_verify(
+        &mut self,
+        target: Destination,
+        active: impl Fn() -> Result<()>,
+    ) -> Result<Status> {
+        if !self.demo {
+            let previous = self.document_id()?;
+            active()?;
+            self.load_folder(target)?;
+            // Wait for the new document and exact folder before tab selection.
+            let folder = match target {
+                Destination::Focused | Destination::Other => Destination::Inbox,
+                _ => target,
+            };
+            let deadline = Instant::now() + Duration::from_secs(12);
+            loop {
+                active()?;
+                match self.status() {
+                    Ok(s)
+                        if s.state == State::MailList
+                            && s.view.is_some_and(|v| {
+                                v.matches(folder) && (target == folder || v.tab != Tab::Unknown)
+                            }) =>
+                    {
+                        if self.document_id()? != previous {
+                            break;
+                        }
+                    }
+                    Ok(s) if s.state == State::SignIn => return Err(Failure::SignIn),
+                    Ok(s) if s.state == State::NetworkError => return Err(Failure::NetworkError),
+                    Ok(s) if s.state == State::OutsideOutlook => {
+                        return Err(Failure::OutsideOutlook);
+                    }
+                    Err(Failure::TabChanged) | Ok(_) => {}
+                    Err(e) => return Err(e),
+                }
+                if Instant::now() >= deadline {
+                    return Err(Failure::NavigationUnconfirmed);
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+        }
+        active()?;
+        let result = self.evaluate(INSPECT, json!({"action":"navigate","target":target}))?;
+        let state: Status = serde_json::from_value(result).map_err(|_| Failure::InvalidResponse)?;
+        if state.state != State::MailList || !state.view.is_some_and(|v| v.matches(target)) {
+            return Err(Failure::NavigationUnconfirmed);
+        }
+        Ok(state)
+    }
     fn describe(&mut self, id: &str) -> Result<Header> {
         let raw = self.evaluate(INSPECT, json!({"action":"describe","id":id}))?;
         let mut header: Header =
@@ -350,6 +513,7 @@ impl Browser {
     // message. The isolated world verifies the same row again on redemption.
     pub fn chat_preview(&mut self, request: &Request) -> Result<Value> {
         match request {
+            Request::Navigate { target } => Ok(json!({"kind":"navigate", "target":target})),
             Request::Search { query, limit } => Ok(json!({
                 "kind":"search", "query":query, "limit":limit
             })),
@@ -362,11 +526,21 @@ impl Browser {
 
     // Keep approval and execution on one worker. Review the same immutable
     // request and result that cross each boundary, never a later re-fetch.
+    #[cfg(test)]
     pub fn reviewed_data(
         &mut self,
         request: Request,
-        mut confirm: impl FnMut(Review<'_>) -> Result<()>,
+        confirm: impl FnMut(Review<'_>) -> Result<()>,
     ) -> Result<Value> {
+        self.reviewed_with_status(request, confirm)
+            .map(|(data, _)| data)
+    }
+
+    pub fn reviewed_with_status(
+        &mut self,
+        request: Request,
+        mut confirm: impl FnMut(Review<'_>) -> Result<()>,
+    ) -> Result<(Value, Status)> {
         let filter = match &request {
             Request::Search { query, limit } => {
                 confirm(Review::Search {
@@ -391,13 +565,21 @@ impl Browser {
             result: &result,
             filter: filter.as_deref(),
         })?;
-        if self.status()?.state != State::MailList {
-            return Err(Failure::TabChanged);
+        let status = self.status()?;
+        match status.state {
+            State::MailList => {}
+            State::SignIn => return Err(Failure::SignIn),
+            State::OutsideOutlook => return Err(Failure::OutsideOutlook),
+            _ => return Err(Failure::TabChanged),
         }
-        Ok(result)
+        Ok((result, status))
     }
 
     fn data(&mut self, request: Request) -> Result<Value> {
+        self.with_rendering(|browser| browser.extract(request))
+    }
+
+    fn with_rendering<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         // macOS stops animation frames and viewport observers in a hidden
         // tab. Only emulate focus for the authorized operation, never while
         // polling, waiting for approval, signing in, or sitting idle.
@@ -405,12 +587,12 @@ impl Browser {
             || self.window_pid().is_none()
             || self.evaluate("function(){return document.hidden}", Value::Null)? != true
         {
-            return self.extract(request);
+            return run(self);
         }
         self.chrome
             .render_in_background(true)
             .map_err(|_| Failure::TabChanged)?;
-        let result = self.extract(request);
+        let result = run(self);
         self.chrome
             .render_in_background(false)
             .map_err(|_| Failure::TabChanged)?;
@@ -453,7 +635,9 @@ impl Browser {
         )?;
         let mut page: Headers =
             serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-        if page.headers.len() > usize::from(limit)
+        if page.matched_rows > page.rendered_rows
+            || page.headers.len() != page.matched_rows.min(u32::from(limit)) as usize
+            || page.more_rendered != (page.matched_rows > u32::from(limit))
             || page.headers.iter().enumerate().any(|(i, h)| {
                 h.id.as_ref()
                     .is_some_and(|id| !valid_id(id) || id != &format!("{batch}-{i}"))
@@ -467,6 +651,8 @@ impl Browser {
         }
         Ok(
             json!({"headers":page.headers,"more_rendered":page.more_rendered,
+            "view":page.view, "rendered_rows":page.rendered_rows, "matched_rows":page.matched_rows,
+            "returned_rows":page.headers.len(), "order":page.order,
             "untrusted_content":true,"redacted":redacted}),
         )
     }

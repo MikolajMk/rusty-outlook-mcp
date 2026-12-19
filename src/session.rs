@@ -156,10 +156,15 @@ impl Session {
             if let Some(status) = &state {
                 browser.follow_login(&status.state, self.mode == Mode::Menu);
             }
-            if !matches!(
-                state.as_ref().map(|s| &s.state),
-                Some(crate::browser::State::MailList)
-            ) {
+            // A search with no list may still need a confirmed way out.
+            if !state.as_ref().is_some_and(|s| {
+                s.state == crate::browser::State::MailList
+                    || (s.can_navigate()
+                        && self
+                            .pending
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.request, Request::Navigate { .. })))
+            }) {
                 self.pending = None;
             }
             menu.update(state);
@@ -333,22 +338,37 @@ impl Session {
                 Ok(())
             }
         };
-        let response = browser.reviewed_data(req, |decision| {
-            active()?;
-            if !demo && policy.is_none() {
-                decision.confirm(active)?;
+        let response = if let Request::Navigate { target } = req {
+            browser
+                .change_view(target, active)
+                .map(|status| (json!(status), status))
+        } else {
+            browser.reviewed_with_status(req, |decision| {
+                active()?;
+                if !demo && policy.is_none() {
+                    decision.confirm(active)?;
+                }
+                active()
+            })
+        };
+        self.last_poll = None;
+        if let (Err(error), Some(menu)) = (&response, &self.menu) {
+            // A navigation or failed search may already have changed the page.
+            // Never lose an observed sign-in challenge to a fast SSO redirect.
+            if matches!(error, Failure::SignIn | Failure::OutsideOutlook) {
+                menu.require_reauth();
             }
-            active()
-        });
-        active()?;
-        if response.is_ok() {
-            self.last_use = Instant::now();
-            self.last_poll = None;
-            if let Some(menu) = &self.menu {
-                menu.used();
-            }
+            menu.update(browser.status().ok());
         }
-        response
+        active()?;
+        let (data, status) = response?;
+        self.last_use = Instant::now();
+        if let Some(menu) = &self.menu {
+            menu.update(Some(status));
+            menu.used();
+        }
+        active()?;
+        Ok(data)
     }
 }
 
@@ -694,6 +714,7 @@ mod tests {
             folders: true,
             list: true,
             rendered_rows: 17,
+            view: None,
         }));
         assert_eq!(status()["access"], "headers");
         assert_eq!(status()["rendered_rows"], 17);

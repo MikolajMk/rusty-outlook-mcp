@@ -15,8 +15,8 @@ enum Policy: String, Codable, CaseIterable {
     var description: String {
         switch self {
         case .headers: "Sender, subject and date"
-        case .restricted: "Ask in chat for each search or read"
-        case .full: "Read and search without prompts"
+        case .restricted: "Ask to navigate, search or read"
+        case .full: "Navigate, search and read freely"
         }
     }
 
@@ -36,6 +36,7 @@ struct Entry: Decodable, Equatable {
         switch operation {
         case "list": "List headers"
         case "search": "Search"
+        case "navigate": "Change view"
         case "read": "Read message"
         case "start": "Open session"
         case "close": "End session"

@@ -25,6 +25,11 @@ impl Mode {
     pub fn allows(self, request: &Request) -> bool {
         request.access() <= self.ceiling()
             && !(self == Self::Headers && matches!(request, Request::Search { .. }))
+            && (!matches!(request, Request::Navigate { .. }) || self.can_navigate())
+    }
+
+    pub fn can_navigate(self) -> bool {
+        self.menu_controlled() || self == Self::Demo
     }
 
     pub fn menu_controlled(self) -> bool {
@@ -34,7 +39,8 @@ impl Mode {
     pub fn parse_call(self, name: &str, mut args: Value) -> Option<(Request, Option<ChatReply>)> {
         let reply = match args.as_object_mut()?.remove("chat_reply") {
             Some(value)
-                if self.menu_controlled() && matches!(name, "outlook_read" | "outlook_search") =>
+                if self.menu_controlled()
+                    && matches!(name, "outlook_read" | "outlook_search" | "outlook_navigate") =>
             {
                 let reply: ChatReply = serde_json::from_value(value).ok()?;
                 if !valid_token(&reply.id) {
@@ -74,8 +80,25 @@ pub enum ChatDecision {
     Deny,
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Destination {
+    Inbox,
+    Focused,
+    Other,
+    Sent,
+    Archive,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NavigateArgs {
+    target: Destination,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
+    Navigate { target: Destination },
     Open,
     Status,
     Close,
@@ -129,7 +152,7 @@ impl Request {
     pub fn access(&self) -> Access {
         match self {
             Self::List { .. } | Self::Search { .. } => Access::Headers,
-            Self::Read { .. } => Access::Read,
+            Self::Read { .. } | Self::Navigate { .. } => Access::Read,
             _ => Access::Status,
         }
     }
@@ -140,6 +163,10 @@ impl Request {
             "outlook_open" if empty => Some(Self::Open),
             "outlook_close" if empty => Some(Self::Close),
             "outlook_status" if empty => Some(Self::Status),
+            "outlook_navigate" => {
+                let NavigateArgs { target } = serde_json::from_value(args).ok()?;
+                Some(Self::Navigate { target })
+            }
             "outlook_list_visible" | "outlook_search" => {
                 if args.get("query").is_some_and(Value::is_null) {
                     return None;
@@ -172,7 +199,45 @@ mod tests {
     use super::*;
     use serde_json::json;
     #[test]
-    fn chat_replies_are_strict_and_only_available_on_menu_search_and_read() {
+    fn navigation_has_a_closed_set_of_targets_and_launch_modes() {
+        for target in ["inbox", "focused", "other", "sent", "archive"] {
+            let args = json!({"target":target});
+            for mode in [
+                Mode::Menu,
+                Mode::Http,
+                Mode::Demo,
+                Mode::Ask,
+                Mode::Headers,
+                Mode::Status,
+            ] {
+                assert_eq!(
+                    mode.parse_call("outlook_navigate", args.clone()).is_some(),
+                    matches!(mode, Mode::Menu | Mode::Http | Mode::Demo)
+                );
+                let reply = json!({"id":"b".repeat(32),"decision":"allow_once"});
+                assert_eq!(
+                    mode.parse_call(
+                        "outlook_navigate",
+                        json!({"target":target,"chat_reply":reply})
+                    )
+                    .is_some(),
+                    mode.menu_controlled()
+                );
+            }
+        }
+        for args in [
+            json!({}),
+            json!({"target":null}),
+            json!({"target":"../mail/inbox/"}),
+            json!({"target":"https://example.org/"}),
+            json!({"target":"inbox", "url":"https://example.org/"}),
+        ] {
+            assert!(Mode::Http.parse_call("outlook_navigate", args).is_none());
+        }
+    }
+
+    #[test]
+    fn chat_replies_are_strict_and_only_available_on_menu_operations() {
         let reply = json!({"id":"b".repeat(32),"decision":"allow_once"});
         for mode in [Mode::Menu, Mode::Http] {
             assert!(

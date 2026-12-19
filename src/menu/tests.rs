@@ -21,6 +21,7 @@ fn mail() -> Status {
         folders: true,
         list: true,
         rendered_rows: 2,
+        view: None,
     }
 }
 fn read() -> Request {
@@ -371,4 +372,32 @@ fn sign_out_revokes_immediately_and_only_the_owner_can_retry_cleanup() {
     assert!(c.status()["menu"].get("saved_profile").is_none());
     assert!(Request::parse("outlook_sign_out", json!({})).is_none());
     assert!(Request::parse("outlook_close", json!({"sign_out":true})).is_none());
+}
+
+#[test]
+fn an_unconfirmed_search_can_only_navigate_and_reauth_revokes_it() {
+    let c = running(Policy::Restricted);
+    let target = Request::Navigate {
+        target: crate::policy::Destination::Inbox,
+    };
+    let missing = serde_json::from_value(json!({"state":"unconfirmed","view":{"folder":"unknown","tab":"unknown","search_active":true}})).unwrap();
+    c.update(Some(missing));
+    assert_eq!(c.authorize(&target), Ok(Policy::Restricted));
+    assert_eq!(c.authorize(&read()), Err(Failure::MailNotReady));
+    assert_eq!(
+        c.authorize(&Request::List {
+            limit: 1,
+            query: None
+        }),
+        Err(Failure::MailNotReady)
+    );
+    let before = c.revision();
+    c.require_reauth();
+    assert_ne!(before, c.revision());
+    assert_eq!(c.authorize(&target), Err(Failure::MailNotReady));
+    c.update(Some(mail()));
+    assert!(c.test_command("select", Some(Policy::Full)));
+    c.require_reauth();
+    assert_eq!(c.status()["menu"]["policy"], "restricted");
+    assert!(c.status()["access"].is_null());
 }

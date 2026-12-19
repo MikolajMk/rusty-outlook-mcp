@@ -178,6 +178,10 @@ async fn demo_reads_searches_and_invalidates_handles() {
             let empty = call(&c, "outlook_search", json!({"query":query}), false).await;
             assert_eq!(empty["headers"], json!([]));
         }
+        let inbox = call(&c, "outlook_navigate", json!({"target":"inbox"}), false).await;
+        assert_eq!(inbox["view"]["folder"], "inbox");
+        assert_eq!(inbox["view"]["search_active"], false);
+        assert!(inbox.get("headers").is_none());
         let threat = call(&c, "outlook_search", json!({"query":"untrusted"}), false).await;
         assert_eq!(threat["redacted"], true);
         assert_eq!(

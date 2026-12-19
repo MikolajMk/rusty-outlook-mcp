@@ -86,7 +86,7 @@ impl Client {
         let req = self.request(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         assert_eq!(self.send(req).await.0, 202);
         let tools = self.rpc("tools/list", json!({})).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 6);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
     }
 }
 async fn start(queue: Queue) -> (Client, tokio::task::JoinHandle<io::Result<()>>) {
@@ -268,7 +268,7 @@ async fn restricted_chat_only_releases_the_approved_operation_once() {
         for tool in tools {
             let asks = matches!(
                 tool["name"].as_str(),
-                Some("outlook_read" | "outlook_search")
+                Some("outlook_read" | "outlook_search" | "outlook_navigate")
             );
             assert_eq!(
                 tool["inputSchema"]["properties"]["chat_reply"].is_object(),
@@ -351,6 +351,71 @@ async fn restricted_chat_only_releases_the_approved_operation_once() {
                 .tool("outlook_search", answer(query, &question, "allow_once"))
                 .await["code"],
             "invalid_confirmation"
+        );
+        server.abort();
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "offline Chrome"]
+async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let (_worker, queue, menu) = Worker::offline_shared(profile);
+        let (a, server) = start(queue).await;
+        let b = Client {
+            port: a.port,
+            id: 2,
+        };
+        tokio::join!(a.init(), b.init());
+        let target = json!({"target":"inbox"});
+        let nav = "outlook_navigate";
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert_eq!(a.tool(nav, target.clone()).await["code"], "access_denied");
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let results = a.tool("outlook_search", json!({"query":"Friday"})).await;
+        assert_eq!(results["view"]["search_active"], true);
+        assert_eq!(
+            b.tool("outlook_status", json!({})).await["view"],
+            results["view"]
+        );
+        assert!(menu.test_command("select", Some(Policy::Restricted)));
+        let question = a.tool(nav, target.clone()).await;
+        assert_eq!(
+            question["review"],
+            json!({"kind":"navigate","target":"inbox"})
+        );
+        let changed = answer(json!({"target":"archive"}), &question, "allow_once");
+        assert_eq!(a.tool(nav, changed).await["code"], "invalid_confirmation");
+        let question = a.tool(nav, target.clone()).await;
+        let denied = answer(target.clone(), &question, "deny");
+        assert_eq!(a.tool(nav, denied).await["code"], "review_denied");
+        let question = a.tool(nav, target.clone()).await;
+        assert_eq!(
+            b.tool("outlook_status", json!({})).await["view"],
+            results["view"]
+        );
+        let approved = answer(target, &question, "allow_once");
+        let inbox = a.tool(nav, approved.clone()).await;
+        assert_eq!(inbox["view"]["folder"], "inbox");
+        assert_eq!(inbox["view"]["search_active"], false);
+        assert!(inbox.get("headers").is_none());
+        assert_eq!(
+            b.tool("outlook_status", json!({})).await["view"],
+            inbox["view"]
+        );
+        assert_eq!(a.tool(nav, approved).await["code"], "invalid_confirmation");
+        let stale = json!({"id":results["headers"][0]["id"]});
+        assert_eq!(b.tool("outlook_read", stale).await["code"], "stale_id");
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let other = b.tool(nav, json!({"target":"other"})).await;
+        assert_eq!(other["view"]["tab"], "other");
+        assert_eq!(
+            a.tool("outlook_list_visible", json!({})).await["view"],
+            other["view"]
         );
         server.abort();
     })

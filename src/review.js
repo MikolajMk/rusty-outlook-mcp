@@ -16,7 +16,7 @@ function render(payload) {
   };
   const header = h => {
     const card = node(get('preview'), 'article');
-    for (const [label, value] of [['From',h.sender],['Subject',h.subject],['Date',h.date]]) {
+    for (const [label, value] of [['From',h.sender],['Subject',h.subject],['Date',[h.date,h.date_time].filter(Boolean).join(' · ') || null]]) {
       node(card, 'b', label);
       node(card, 'pre', value ?? '—');
     }

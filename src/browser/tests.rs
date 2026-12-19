@@ -537,6 +537,16 @@ fn shared_login_hides_the_dedicated_window_and_resumes_headless() {
             })
             .unwrap();
         assert!(body["message"]["text"].as_str().unwrap().contains("Friday"));
+        let inbox = b.change_view(Destination::Inbox, || Ok(())).unwrap();
+        assert_eq!(inbox.rendered_rows, 4);
+        assert!(inbox.view.unwrap().matches(Destination::Inbox));
+        if !saved {
+            assert_eq!(
+                b.evaluate("function(){return document.hidden}", Value::Null)
+                    .unwrap(),
+                true
+            );
+        }
         menu.closed(None);
     }
 }
@@ -590,6 +600,8 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
         })
         .unwrap();
     assert!(body["message"]["text"].as_str().unwrap().contains("Friday"));
+    let other = b.change_view(Destination::Other, || Ok(())).unwrap();
+    assert!(other.view.unwrap().matches(Destination::Other));
     if gui {
         assert!(b.chrome.minimized().unwrap());
         b.chrome.set_minimized(false).unwrap();
@@ -819,4 +831,255 @@ fn reading_pane_rejects_substituted_messages_in_the_same_conversation() {
         result,
         Err(Failure::ReadingPaneUnconfirmed(PaneIssue::BindingMismatch))
     );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn navigation_leaves_search_and_returns_only_verified_view_metadata() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let initial = b.status().unwrap();
+    assert!(initial.view.unwrap().matches(Destination::Inbox));
+    assert!(initial.search);
+    let search = b.headers("search", 10, Some("Friday".to_owned())).unwrap();
+    assert_eq!(search["view"]["search_active"], true);
+    assert_eq!(search["view"]["folder"], "unknown");
+    let id = search["headers"][0]["id"].as_str().unwrap();
+    for (target, count) in [
+        (Destination::Inbox, 4),
+        (Destination::Focused, 2),
+        (Destination::Other, 2),
+        (Destination::Sent, 1),
+        (Destination::Archive, 0),
+        (Destination::Inbox, 4),
+    ] {
+        let status = b.change_view(target, || Ok(())).unwrap();
+        assert_eq!(status.rendered_rows, count);
+        assert!(status.view.unwrap().matches(target));
+        assert_eq!(b.status().unwrap(), status);
+        assert!(!json!(status).to_string().contains("Example"));
+        assert!(matches!(b.describe(id), Err(Failure::StaleId)));
+    }
+    let page = b.headers("list", 1, Some("Ada".to_owned())).unwrap();
+    assert_eq!(page["rendered_rows"], 4);
+    assert_eq!(page["matched_rows"], 2);
+    assert_eq!(page["returned_rows"], 1);
+    assert_eq!(page["more_rendered"], true);
+    assert_eq!(page["view"], json!(initial.view));
+    assert_eq!(page["order"], "outlook");
+    assert_eq!(
+        b.evaluate(
+            "function(){return document.querySelector('main').childElementCount}",
+            Value::Null
+        )
+        .unwrap(),
+        0
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn navigation_rejects_spoofed_tabs_unchanged_rows_and_conflicting_folders() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let simulated = |path| json!({"location":{"origin":"https://outlook.cloud.microsoft","pathname":path},"request":{"action":"status"}});
+    let status = b
+        .evaluate(SIMULATE, simulated("/mail/0/search/private-query"))
+        .unwrap();
+    assert_eq!(status["view"]["search_active"], true);
+    assert!(!status.to_string().contains("private-query"));
+    let status = b
+        .evaluate(SIMULATE, simulated("/mail/0/sentitems/"))
+        .unwrap();
+    assert_eq!(status["view"]["folder"], "unknown");
+    b.evaluate(
+        r#"function(){
+        const tabs = document.querySelectorAll('[role=tab]');
+        tabs[0].textContent='Priorytetowe'; tabs[1].textContent='Inne';
+        document.querySelector('[role=treeitem]').textContent='Skrzynka odbiorcza (8)';
+        return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    assert!(
+        b.change_view(Destination::Other, || Ok(()))
+            .unwrap()
+            .view
+            .unwrap()
+            .matches(Destination::Other)
+    );
+    b.chrome
+        .call(
+            "Runtime.evaluate",
+            json!({"expression":r#"
+        tabs[0].onclick = () => tabs[0].setAttribute('aria-selected','true');
+    "#}),
+        )
+        .unwrap();
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(
+        b.change_view(Destination::Focused, || Ok(())),
+        Err(Failure::NavigationUnconfirmed)
+    );
+    assert!(matches!(
+        b.describe(page["headers"][0]["id"].as_str().unwrap()),
+        Err(Failure::StaleId)
+    ));
+    b.evaluate(
+        r#"function(){
+        const strip = document.querySelector('[role=tablist]');
+        const fake = document.createElement('div');
+        fake.setAttribute('role','document');
+        fake.append(strip);
+        document.body.append(fake);
+        strip.addEventListener('click',()=>document.body.dataset.clicked='yes');
+        return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    assert_eq!(
+        b.change_view(Destination::Other, || Ok(())),
+        Err(Failure::NavigationUnconfirmed)
+    );
+    assert_eq!(
+        b.evaluate(
+            "function(){return !!document.body.dataset.clicked}",
+            Value::Null
+        )
+        .unwrap(),
+        false
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn dates_sort_before_limiting_and_never_disclose_raw_tooltips() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let set = r#"function(values) {
+        document.documentElement.lang='en-US';
+        document.querySelectorAll('.qq2gS').forEach((el,i)=>el.title=values[i]);
+        return true;
+    }"#;
+    b.evaluate(
+        set,
+        json!([
+            "2025-12-29T23:59:00",
+            "Mon, 1/5/2026 12:01 AM",
+            "31.12.2025 12:00",
+            "pon., 05.01.2026 00:02"
+        ]),
+    )
+    .unwrap();
+    let page = b.headers("list", 2, None).unwrap();
+    assert_eq!(page["order"], "newest_first");
+    assert_eq!(page["headers"][0]["date_time"], "2026-01-05T00:02:00");
+    assert_eq!(page["headers"][1]["date_time"], "2026-01-05T00:01:00");
+    assert_eq!(page["headers"][0]["subject"], "Lunch 🍏");
+    let id = page["headers"][0]["id"].as_str().unwrap().to_owned();
+    let body = b.data(Request::Read { id, max_chars: 100 }).unwrap();
+    assert_eq!(body["message"]["text"], "Lunch at noon.");
+    b.evaluate(
+        set,
+        json!([
+            "2026-01-02T00:30:00+02:00",
+            "2026-01-01T23:00:00Z",
+            "2026-01-01T01:00:00Z",
+            "2026-01-01T00:00:00Z"
+        ]),
+    )
+    .unwrap();
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(page["headers"][0]["subject"], "Weekly update");
+    assert_eq!(page["headers"][0]["date_time"], "2026-01-01T23:00:00Z");
+    b.evaluate(
+        set,
+        json!([
+            "2026-01-01T01:00:00Z",
+            "2026-01-02T01:00:00",
+            "private-tooltip",
+            "29.02.2025 07:15"
+        ]),
+    )
+    .unwrap();
+    let page = b.headers("list", 10, None).unwrap();
+    assert_eq!(page["order"], "outlook");
+    assert_eq!(page["headers"][0]["subject"], "Project Crane");
+    assert_eq!(page["headers"][2]["date_time"], Value::Null);
+    assert_eq!(page["headers"][3]["date_time"], Value::Null);
+    assert!(!page.to_string().contains("private-tooltip"));
+    let page = b.headers("list", 2, Some("Example".to_owned())).unwrap();
+    assert_eq!(page["order"], "outlook");
+    b.evaluate(
+        set,
+        json!([
+            "Friday, December 18, 2026 at 1:25 PM",
+            "piątek, 18 grudnia 2026 13:26",
+            "Mon, Jan 5, 2026 9:00 AM",
+            "5 stycznia 2026 8:00"
+        ]),
+    )
+    .unwrap();
+    let page = b.headers("search", 1, Some("Example".to_owned())).unwrap();
+    assert_eq!(page["order"], "newest_first");
+    assert_eq!(page["headers"][0]["date_time"], "2026-12-18T13:26:00");
+    assert_eq!(page["headers"][0]["subject"], "Weekly update");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn empty_search_recovery_and_delayed_inbox_rows_are_verified() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let result = b
+        .headers("search", 5, Some("missing-query".to_owned()))
+        .unwrap();
+    assert_eq!(result["returned_rows"], 0);
+    assert_eq!(result["view"]["search_active"], true);
+    b.evaluate(
+        "function(){document.querySelector('[role=listbox]').hidden=true;return true}",
+        Value::Null,
+    )
+    .unwrap();
+    let missing = b.status().unwrap();
+    assert_eq!(missing.state, State::Unconfirmed);
+    assert!(missing.can_navigate());
+    assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
+    let inbox = b.change_view(Destination::Inbox, || Ok(())).unwrap();
+    assert_eq!(inbox.rendered_rows, 4);
+    let doc = b.document_id().unwrap();
+    // Simulate landing on a production route before the virtual list renders.
+    b.chrome
+        .call(
+            "Runtime.evaluate",
+            json!({"expression":r#"
+        list.replaceChildren();
+        setTimeout(() => render(''), 350);
+    "#}),
+        )
+        .unwrap();
+    let args = json!({"location":{"origin":"https://outlook.cloud.microsoft","pathname":"/mail/0/inbox/"},
+        "request":{"action":"navigate","target":"inbox"}});
+    let result = b.evaluate(SIMULATE, args).unwrap();
+    assert_eq!(result["rendered_rows"], 4);
+    assert_eq!(result["view"]["folder"], "inbox");
+    assert_eq!(b.document_id().unwrap(), doc);
+    let args = json!({"location":{"origin":"https://outlook.cloud.microsoft","pathname":"/mail/inbox/"},
+        "request":{"action":"navigate","target":"other"}});
+    let result = b.evaluate(SIMULATE, args).unwrap();
+    assert_eq!(result["view"]["tab"], "other");
+    assert_eq!(result["rendered_rows"], 2);
+    let page = b.headers("list", 1, None).unwrap();
+    b.evaluate(
+        r#"function(){
+        const tabs = document.querySelectorAll('[role=tab]');
+        tabs[0].setAttribute('aria-selected','true');
+        tabs[1].setAttribute('aria-selected','false');
+        return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    assert!(matches!(
+        b.describe(page["headers"][0]["id"].as_str().unwrap()),
+        Err(Failure::StaleId)
+    ));
 }

@@ -57,10 +57,18 @@ pub enum Policy {
 }
 impl Policy {
     pub fn allows(self, request: &Request) -> bool {
-        self != Self::Headers || !matches!(request, Request::Read { .. } | Request::Search { .. })
+        self != Self::Headers
+            || !matches!(
+                request,
+                Request::Read { .. } | Request::Search { .. } | Request::Navigate { .. }
+            )
     }
     pub fn asks(self, request: &Request) -> bool {
-        self == Self::Restricted && matches!(request, Request::Search { .. } | Request::Read { .. })
+        self == Self::Restricted
+            && matches!(
+                request,
+                Request::Search { .. } | Request::Read { .. } | Request::Navigate { .. }
+            )
     }
 }
 
@@ -194,17 +202,20 @@ impl Panel {
         self.status = None;
         self.change(Phase::Starting);
     }
+    fn require_reauth(&mut self) {
+        // Invalidate queued work immediately, even during the SSO grace period.
+        if self.policy != Policy::Full && self.status.as_ref().is_some_and(Status::can_navigate) {
+            self.change(Phase::Running);
+        }
+        self.restrict("reauth");
+    }
     fn observe(&mut self, status: Option<Status>, now: Instant) {
         if self.phase != Phase::Running {
             return;
         }
         let state = status.as_ref().map(|s| &s.state);
         if matches!(state, Some(State::SignIn | State::OutsideOutlook)) {
-            // Invalidate queued work immediately, even during the SSO grace period.
-            if self.policy != Policy::Full && self.mail_ready() {
-                self.change(Phase::Running);
-            }
-            self.restrict("reauth");
+            self.require_reauth();
         }
         if let Some(silent) = &mut self.silent {
             if silent.needs_login(state, now) {
@@ -346,6 +357,14 @@ impl Controller {
             }
         })
     }
+    pub fn require_reauth(&self) {
+        self.with(|p| {
+            if p.phase == Phase::Running {
+                p.require_reauth();
+                p.status = None;
+            }
+        });
+    }
     pub fn update(&self, status: Option<Status>) {
         self.with(|p| p.observe(status, Instant::now()))
     }
@@ -420,6 +439,11 @@ impl Controller {
             if p.phase != Phase::Running || !p.policy.allows(req) {
                 return Err(Failure::AccessDenied);
             }
+            if matches!(req, Request::Navigate { .. })
+                && p.status.as_ref().is_some_and(Status::can_navigate)
+            {
+                return Ok(p.policy);
+            }
             match p.status.as_ref().map(|s| &s.state) {
                 Some(State::MailList) => Ok(p.policy),
                 Some(State::SignIn) => Err(Failure::SignIn),
@@ -434,6 +458,7 @@ impl Controller {
         let op = match request {
             Request::List { .. } => "list",
             Request::Search { .. } => "search",
+            Request::Navigate { .. } => "navigate",
             Request::Read { .. } => "read",
             _ => return,
         };

@@ -2,7 +2,15 @@
 <html lang="en"><head><meta charset="utf-8"><meta name="outlook-demo">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
 <title>Offline Outlook fixture</title></head>
-<body><div role="tree"><div role="treeitem">Inbox</div></div>
+<body><div role="tree">
+<div role="treeitem" aria-selected="true">Inbox</div>
+<div role="treeitem" aria-selected="false">Sent Items</div>
+<div role="treeitem" aria-selected="false">Archive</div>
+</div>
+<div role="tablist">
+<button role="tab" type="button" aria-selected="false">Focused</button>
+<button role="tab" type="button" aria-selected="false">Other</button>
+</div>
 <input role="combobox" id="topSearchInput" aria-label="Search mail">
 <h2 id="heading">Inbox</h2><section role="listbox" aria-label="Message list"></section>
 <main></main>
@@ -15,10 +23,11 @@ const messages = [
 ];
 const list = document.querySelector('[role=listbox]');
 const pane = document.querySelector('main');
-function render(query, retained = new Map()) {
+function render(query, retained = new Map(), subset = null) {
   list.replaceChildren();
   pane.replaceChildren();
   for (const [index, [sender,subject,date,text]] of messages.entries()) {
+    if (subset && !subset.includes(index)) continue;
     if (![sender,subject,text].some(value => value.toLowerCase().includes(query.toLowerCase()))) continue;
     const old = retained.get('private-demo-key-' + index);
     if (old) {
@@ -43,8 +52,23 @@ function render(query, retained = new Map()) {
     };
     list.append(row);
   }
-  if (!list.children.length) list.innerHTML = '<span role="status">No results</span>';
+  if (!list.children.length) list.innerHTML = query ? '<span role="status">No results</span>' : '<span role="status">This folder is empty</span>';
 }
+const folders = [...document.querySelectorAll('[role=treeitem]')];
+const tabs = [...document.querySelectorAll('[role=tab]')];
+function go(folder, tab) {
+  folders.forEach(item => item.setAttribute('aria-selected', String(folder === item)));
+  tabs.forEach(item => item.setAttribute('aria-selected', String(tab === item)));
+  document.querySelector('[role=tablist]').hidden = folder !== folders[0];
+  document.querySelector('input').value = '';
+  document.querySelector('h2').textContent = folder.textContent;
+  list.hidden = false;
+  list.removeAttribute('aria-busy');
+  const subset = tab ? [[0,2],[1,3]][tabs.indexOf(tab)] : [null,[1],[]][folders.indexOf(folder)];
+  render('', new Map(), subset);
+}
+folders.forEach(item => item.onclick = () => go(item));
+tabs.forEach(item => item.onclick = () => go(folders[0],item));
 render('');
 document.querySelector('input').onkeydown = event => {
   if (event.key !== 'Enter') return;
