@@ -142,7 +142,10 @@ async fn endpoint_rejects_bad_auth_origins_forwarding_and_oversize() {
 #[ignore = "offline Chrome"]
 async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
     timeout(Duration::from_secs(30), async {
-        let (_worker, queue, menu) = Worker::offline_shared();
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let path = profile.prepare().unwrap().to_owned();
+        let (_worker, queue, menu) = Worker::offline_shared(profile);
         let (a, server) = start(queue).await;
         let b = Client {
             port: a.port,
@@ -159,15 +162,6 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
         }
         let page = a.tool("outlook_list_visible", json!({"limit":1})).await;
         assert_eq!(page["headers"][0]["subject"], "Project Crane");
-        assert!(menu.test_command("pause", None));
-        assert_eq!(b.tool("outlook_status", json!({})).await["state"], "paused");
-        for client in [a, b] {
-            assert_eq!(
-                client.tool("outlook_list_visible", json!({})).await["code"],
-                "access_denied"
-            );
-        }
-        assert!(menu.test_command("resume", None));
         assert!(menu.test_command("select", Some(Policy::Full)));
         let results = b.tool("outlook_search", json!({"query":"Friday"})).await;
         let stale = a
@@ -183,17 +177,27 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
                 .unwrap()
                 .contains("Friday")
         );
-        assert!(menu.test_command("pause", None));
-        assert!(menu.test_command("resume", None));
-        assert_eq!(
-            b.tool("outlook_status", json!({})).await["menu"]["policy"],
-            "restricted"
-        );
-        assert_eq!(a.tool("outlook_close", json!({})).await["state"], "closed");
-        assert_eq!(
-            b.tool("outlook_list_visible", json!({})).await["code"],
-            "closed"
-        );
+        menu.test_idle();
+        for client in [a, b] {
+            assert_eq!(
+                client.tool("outlook_status", json!({})).await["menu"]["policy"],
+                "restricted"
+            );
+            assert!(
+                client
+                    .tool("outlook_list_visible", json!({"limit":1}))
+                    .await["headers"]
+                    .is_array()
+            );
+        }
+        assert!(menu.test_command("sign_out", None));
+        for client in [a, b] {
+            assert_eq!(
+                client.tool("outlook_list_visible", json!({})).await["code"],
+                "closed"
+            );
+        }
+        assert!(!path.exists());
         assert_eq!(
             b.tool("outlook_open", json!({})).await["state"],
             "approval_required"

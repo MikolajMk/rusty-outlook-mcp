@@ -7,9 +7,9 @@ struct Panel: View {
     private var sessionColor: Color {
         guard let peer else { return .secondary }
         if peer.error != nil || peer.state == "network_error" { return .red }
-        if peer.paused || peer.phase == .requested || peer.state == "sign_in" { return .orange }
-        if peer.phase == .starting || peer.phase == .closing || peer.phase == .forgetting { return .blue }
-        return peer.active && peer.state == "mail_list" ? .green : .secondary
+        if peer.phase == .requested || peer.state == "sign_in" { return .orange }
+        if peer.phase.changing { return .blue }
+        return peer.signedIn ? .green : .secondary
     }
 
     var body: some View {
@@ -102,8 +102,8 @@ struct Panel: View {
                 if model.serviceInstalled {
                     if let peer, peer.isShared {
                         Button("Stop Server") { model.setHTTP(running: false) }
-                            .disabled(model.busy || peer.phase != .closed)
-                            .help(peer.phase == .closed ? "Disconnect all HTTP clients" : "End the Outlook session first")
+                            .disabled(model.busy || peer.phase.changing)
+                            .help("Disconnect all HTTP clients and keep the sign-in profile")
                     } else if !model.peers.contains(where: \.isShared) {
                         Button("Start HTTP") { model.setHTTP(running: true) }.disabled(model.busy)
                     }
@@ -121,31 +121,23 @@ struct Panel: View {
             status("Microsoft Outlook", peer?.status ?? "Unavailable", sessionColor)
             if let peer {
                 HStack(spacing: 8) {
-                    if peer.active {
-                        if let seconds = peer.remaining {
-                            let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
-                            Text(peer.isShared ? "Access \(time)" : "Session \(time)")
-                                .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
-                                .help(peer.isShared ? "Time until agent access pauses" : "Time until the session closes")
-                        }
-                        Spacer(minLength: 2)
-                        Button(peer.paused ? "Resume" : "Pause") {
-                            model.send(peer.paused ? .resume : .pause, to: peer)
-                        }
-                        Button(peer.isShared ? "Close Window" : "End Session", role: .destructive) { model.send(.end, to: peer) }
-                            .help(peer.isShared ? "End access for all HTTP clients and keep the local profile" : "End this session")
-                    } else if peer.phase == .starting || peer.phase == .closing || peer.phase == .forgetting {
+                    if peer.phase == .requested {
+                        Button("Deny") { model.send(.end, to: peer) }
+                    } else if peer.phase.changing {
                         ProgressView().controlSize(.small)
-                    } else {
-                        if peer.phase == .requested {
-                            Button("Deny") { model.send(.end, to: peer) }
-                        } else if peer.canForget {
-                            Button("Forget Sign-In…") { model.forgetSignIn(peer) }
+                    }
+                    Spacer(minLength: 2)
+                    if peer.canSignOut {
+                        Button(peer.error == "sign_out_failed" ? "Retry Sign Out…" : "Sign Out…", role: .destructive) {
+                            model.signOut(peer)
                         }
-                        Spacer()
-                        Button(peer.savedProfile == true ? "Allow Access…" : "Open Outlook…") { model.send(.start, to: peer, policy: model.choice) }
-                            .buttonStyle(.borderedProminent)
-                            .help(peer.isShared ? "Start a shared session for all HTTP clients" : "Start a private session")
+                    }
+                    if (peer.phase == .closed || peer.phase == .requested) && peer.error != "sign_out_failed" {
+                        Button(peer.savedProfile == true ? "Reconnect" : "Sign In…") {
+                            model.send(.start, to: peer, policy: model.choice)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .help(peer.isShared ? "Connect Outlook for all HTTP clients" : "Start a private session")
                     }
                 }.controlSize(.small).frame(minHeight: 20).disabled(model.busy)
             }
@@ -184,7 +176,7 @@ struct Panel: View {
         card {
             ForEach(Policy.allCases, id: \.self) { mode in
                 let selected = model.policy == mode
-                let locked = mode == .full && peer?.active != true
+                let locked = mode == .full && peer?.signedIn != true
                 if mode != .headers { Divider() }
                 Button { model.choose(mode) } label: {
                     HStack(spacing: 10) {
@@ -192,7 +184,7 @@ struct Panel: View {
                             .foregroundStyle(selected ? Color.accentColor : .secondary)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(mode.title).fontWeight(.medium)
-                            Text(locked ? "Open Outlook first" : mode.description)
+                            Text(locked ? "Sign in first" : mode.description)
                                 .font(.system(size: 12)).foregroundStyle(.secondary)
                         }
                         Spacer(minLength: 2)
@@ -204,7 +196,7 @@ struct Panel: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .disabled(locked || model.busy || peer?.paused == true || peer?.phase == .starting || peer?.phase == .closing || peer?.phase == .forgetting)
+                .disabled(locked || model.busy || peer?.phase.changing == true)
             }
         }
     }

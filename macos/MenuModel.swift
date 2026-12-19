@@ -86,7 +86,7 @@ final class MenuModel: ObservableObject {
             let result = await control.request(peer.pid, cmd)
             if let result, result.accepted {
                 if let index = peers.firstIndex(where: { $0.pid == peer.pid }) { peers[index] = result }
-                if action == .end || action == .forget { choice = .restricted }
+                if action == .end || action == .signOut { choice = .restricted }
             } else {
                 warning = "Session changed. Check permissions."
             }
@@ -100,13 +100,13 @@ final class MenuModel: ObservableObject {
             if mode != .full { choice = mode }
             return
         }
-        guard !peer.paused, mode != peer.policy else { return }
+        guard mode != peer.policy, mode != .full || peer.signedIn else { return }
         if mode == .full {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Allow Full Read for this session?"
+            alert.messageText = "Allow Full Read?"
             let who = peer.isShared ? "All clients with the HTTP token" : "This client"
-            alert.informativeText = who + " can search and read without asking. Opening mail may mark it as read. Pause or end the session to revoke access."
+            alert.informativeText = who + " can search and read without asking. After 15 minutes of inactivity, access returns to Restricted. Opening mail may mark it as read."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Allow Full Read")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
@@ -114,22 +114,24 @@ final class MenuModel: ObservableObject {
         send(.select, to: peer, policy: mode)
     }
 
-    func forgetSignIn(_ peer: Snapshot) {
-        guard peer.canForget, !busy else { return }
+    func signOut(_ peer: Snapshot) {
+        guard peer.canSignOut, !busy else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = "Forget the Outlook sign-in?"
-        alert.informativeText = "This deletes the local Outlook MCP profile and cached mail on this Mac. Other Chrome profiles and devices are unaffected."
+        alert.messageText = "Sign out of Outlook MCP?"
+        alert.informativeText = peer.isShared
+            ? "All connected clients lose access. This removes the Outlook MCP profile and cached mail from this Mac. Other Chrome profiles and devices are unaffected."
+            : "This closes the private Outlook window and clears this session."
         alert.addButton(withTitle: "Cancel")
-        alert.addButton(withTitle: "Forget Sign-In")
+        alert.addButton(withTitle: "Sign Out")
         guard alert.runModal() == .alertSecondButtonReturn else { return }
-        send(.forget, to: peer)
+        send(.signOut, to: peer)
     }
 
     func setHTTP(running: Bool) {
         guard serviceInstalled, !busy else { return }
         let http = peers.first(where: \.isShared)
-        guard running == (http == nil), http == nil || http?.phase == .closed else { return }
+        guard running == (http == nil), http?.phase.changing != true else { return }
         busy = true
         generation += 1
         warning = nil
@@ -146,7 +148,7 @@ final class MenuModel: ObservableObject {
     func endAll() async {
         polling?.cancel()
         generation += 1
-        for peer in await control.scan() where peer.phase != .closed {
+        for peer in await control.scan() where peer.phase != .closed && peer.phase != .signingOut {
             _ = await control.request(peer.pid, Command(action: .end, revision: peer.revision))
         }
     }

@@ -11,13 +11,13 @@ struct MenuTests {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         let data = Data(#"""
         {"pid":42,"phase":"running","state":"mail_list","policy":"restricted","revision":"fixture","shared":true,
-         "accepted":true,"paused":false,"remaining":842,"error":null,
+         "accepted":true,"error":null,
          "version":"test","history":[{"operation":"read","time":100,"outcome":"denied"},
          {"operation":"list","time":90,"outcome":"ok"}]}
         """#.utf8)
         let session = try decoder.decode(Snapshot.self, from: data)
         precondition(session.isShared && session.clientLabel == "Shared HTTP")
-        precondition(session.status == "Ready" && session.remaining == 842)
+        precondition(session.status == "Signed in" && session.signedIn && session.canSignOut)
         precondition(session.history.first?.result == "Denied")
         precondition(Policy.allCases == [.headers, .restricted, .full])
         precondition(Policy.allCases.map(\.title) == ["Headers Only", "Restricted", "Full Read"])
@@ -47,25 +47,31 @@ struct MenuTests {
             dict.merge(fields) { _, new in new }
             return try decoder.decode(Snapshot.self, from: JSONSerialization.data(withJSONObject: dict))
         }
-        let local = try changing(["pid": 43, "paused": true, "shared": NSNull()])
+        let local = try changing(["pid": 43, "shared": NSNull()])
         let closed = try changing(["phase": "closed", "state": NSNull(), "history": []])
         let requested = try changing(["phase": "requested", "state": NSNull()])
         let full = try changing(["policy": "full"])
         let saved = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true])
-        let expired = try changing(["paused": true, "remaining": NSNull(), "saved_profile": true])
-        let removing = try changing(["phase": "forgetting", "saved_profile": true])
-        precondition(saved.canForget && saved.status == "Profile saved")
-        precondition(expired.expired && expired.status == "Access expired")
-        precondition(!expired.canForget && !removing.canForget && !local.canForget)
-        precondition(!closed.canForget && !session.canForget)
-        for state in ["saved", "expired", "forgetting", "offline", "closed", "requested", "active", "full", "permissions", "activity", "empty",
-                      "multiple", "setup", "stdio", "paused", "dark"] {
+        let signIn = try changing(["state": "sign_in"])
+        let removing = try changing(["phase": "signing_out", "state": NSNull(), "saved_profile": true])
+        let failed = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true, "error": "sign_out_failed"])
+        precondition(saved.canSignOut && !saved.signedIn && saved.status == "Profile saved")
+        precondition(signIn.canSignOut && !signIn.signedIn && signIn.status == "Sign in via Chrome")
+        precondition(!removing.canSignOut && removing.status == "Signing out…")
+        precondition(failed.canSignOut && failed.status == "Sign-out failed")
+        precondition(!closed.canSignOut && !requested.canSignOut && local.canSignOut)
+        let command = try JSONEncoder().encode(Command(action: .signOut, revision: session.revision))
+        let wire = try JSONSerialization.jsonObject(with: command) as! [String: String]
+        precondition(wire == ["action": "sign_out", "revision": "fixture"])
+        for state in ["saved", "signin", "signingout", "failed", "offline", "closed", "requested", "active", "full",
+                      "permissions", "activity", "empty", "multiple", "setup", "stdio", "private", "dark"] {
             model.peers = [session]
             model.follow(42)
             switch state {
             case "saved": model.peers = [saved]
-            case "expired": model.peers = [expired]
-            case "forgetting": model.peers = [removing]
+            case "signin": model.peers = [signIn]
+            case "signingout": model.peers = [removing]
+            case "failed": model.peers = [failed]
             case "offline": model.peers = []
             case "closed": model.peers = [closed]
             case "requested": model.peers = [requested]
@@ -73,12 +79,12 @@ struct MenuTests {
             case "permissions": model.page = .permissions
             case "activity": model.page = .activity
             case "empty": model.peers = [closed]; model.page = .activity
-            case "multiple", "setup", "stdio", "paused":
+            case "multiple", "setup", "stdio", "private":
                 model.peers.append(local)
                 model.follow(43)
                 precondition(model.current?.isShared == false)
-                precondition(model.current?.status == "Paused")
-                if state != "paused" { model.follow(42) }
+                precondition(model.current?.status == "Signed in")
+                if state != "private" { model.follow(42) }
                 model.setupExpanded = state == "setup" || state == "stdio"
                 model.setupHTTP = state != "stdio"
             default: break

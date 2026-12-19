@@ -10,8 +10,18 @@ fn owner(c: &Controller, action: &str, policy: Option<Policy>) -> Value {
 fn running(policy: Policy) -> Controller {
     let c = Controller::default();
     assert_eq!(owner(&c, "start", Some(policy))["accepted"], true);
-    c.running(Instant::now() + Duration::from_secs(900));
+    c.running();
+    c.update(Some(mail()));
     c
+}
+fn mail() -> Status {
+    Status {
+        state: State::MailList,
+        search: true,
+        folders: true,
+        list: true,
+        rendered_rows: 2,
+    }
 }
 fn read() -> Request {
     Request::Read {
@@ -65,50 +75,80 @@ fn permissions_are_local_versioned_and_client_specific() {
 }
 
 #[test]
-fn paused_and_expired_grants_never_restore_full_access() {
+fn full_read_idles_to_restricted_but_preserves_the_tab_and_requires_review() {
     let c = running(Policy::Restricted);
-    owner(&c, "select", Some(Policy::Full));
-    let full = c.revision();
-    assert_eq!(c.authorize(&read()), Ok(Policy::Full));
-    owner(&c, "pause", None);
-    assert_ne!(full, c.revision());
-    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
-    assert_eq!(owner(&c, "select", Some(Policy::Full))["accepted"], false);
-    owner(&c, "resume", None);
+    assert!(c.test_command("select", Some(Policy::Full)));
+    let revision = c.revision();
+    c.with(|p| p.full_activity = Some(SystemTime::now() - FULL_IDLE + Duration::from_secs(10)));
+    let before = c.with(|p| p.full_activity);
+    c.handle(Command::Status);
+    c.update(Some(mail()));
+    assert_eq!(c.status()["menu"]["policy"], "full");
+    assert_eq!(c.with(|p| p.full_activity), before);
+    c.used();
+    assert!(c.with(|p| p.full_activity) > before);
+    c.test_idle();
+    assert_ne!(c.revision(), revision);
+    let status = c.status();
+    assert_eq!(status["state"], "mail_list");
+    assert_eq!(status["menu"]["policy"], "restricted");
+    assert_eq!(status["rendered_rows"], 2);
     assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
-    owner(&c, "select", Some(Policy::Full));
-    assert_eq!(c.authorize(&read()), Ok(Policy::Full));
-    c.with(|p| p.last_ping = SystemTime::now() - LEASE);
-    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
-    assert_eq!(c.phase(), Phase::Closing);
-    assert_eq!(c.handle(Command::Status)["phase"], "closing");
-    c.closed(None);
-    assert_eq!(c.phase(), Phase::Closed);
+    assert!(Policy::Restricted.asks(&Review::Search {
+        query: "weekly",
+        limit: 1
+    }));
+    assert!(!c.test_command("select", Some(Policy::Restricted)));
+    assert_eq!(
+        c.handle(Command::Select {
+            revision: revision.to_string(),
+            policy: Policy::Full
+        })["accepted"],
+        false
+    );
 }
 
 #[test]
-fn full_read_uses_the_session_deadline_and_cannot_survive_a_new_session() {
+fn inactivity_never_upgrades_headers_or_ends_restricted() {
+    for policy in [Policy::Headers, Policy::Restricted] {
+        let c = running(policy);
+        let revision = c.revision();
+        c.test_idle();
+        assert_eq!(c.phase(), Phase::Running);
+        assert_eq!(c.revision(), revision);
+        assert_eq!(c.status()["menu"]["policy"], json!(policy));
+        if policy == Policy::Headers {
+            assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+        }
+    }
+}
+
+#[test]
+fn missing_owner_or_reauthentication_never_preserves_full_read() {
     let c = running(Policy::Headers);
-    let deadline = c.with(|p| p.expires.unwrap());
-    let full = owner(&c, "select", Some(Policy::Full));
-    assert_eq!(full["policy"], "full");
-    assert!(full.get("full_remaining").is_none());
-    assert!(c.status()["menu"].get("full_remaining").is_none());
-    assert_eq!(c.with(|p| p.expires), Some(deadline));
-    assert!(deadline > Instant::now() + Duration::from_secs(600));
-    assert_eq!(c.authorize(&read()), Ok(Policy::Full));
-    c.with(|p| p.expires = Some(Instant::now()));
+    assert!(c.test_command("select", Some(Policy::Full)));
+    c.update(Some(Status {
+        state: State::SignIn,
+        ..mail()
+    }));
+    assert_eq!(c.status()["menu"]["policy"], "restricted");
+    assert!(c.status()["access"].is_null());
+    assert_eq!(c.authorize(&read()), Err(Failure::SignIn));
+    assert!(!c.test_command("select", Some(Policy::Full)));
+    c.update(Some(mail()));
+    assert!(c.test_command("select", Some(Policy::Full)));
+    c.with(|p| p.last_ping = Some(Instant::now() - LEASE));
     assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
     assert_eq!(c.phase(), Phase::Closing);
     c.closed(None);
     assert_eq!(c.status()["menu"]["policy"], "restricted");
-    assert_eq!(owner(&c, "start", Some(Policy::Full))["accepted"], false);
-    assert!(
-        serde_json::from_value::<Command>(json!({
-            "action":"start", "revision":c.revision().to_string(), "policy":"strict"
-        }))
-        .is_err()
-    );
+    assert!(!c.test_command("start", Some(Policy::Full)));
+    for action in ["pause", "resume", "forget"] {
+        assert!(
+            serde_json::from_value::<Command>(json!({"action":action,"revision":"fixture"}))
+                .is_err()
+        );
+    }
 }
 
 #[test]
@@ -186,58 +226,37 @@ fn mode_matrix_uses_only_the_required_reviews_on_fictional_messages() {
 }
 
 #[test]
-fn shared_expiry_revokes_access_without_regrant_or_heartbeat_bypass() {
+fn sign_out_revokes_immediately_and_only_the_owner_can_retry_cleanup() {
     let c = Controller::shared();
-    assert!(c.test_command("start", Some(Policy::Restricted)));
-    c.running(Instant::now() + Duration::from_secs(900));
-    assert!(c.test_command("select", Some(Policy::Full)));
-    let revision = c.revision();
-    c.with(|p| p.expires = Some(Instant::now()));
-    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
-    assert_ne!(c.revision(), revision);
-    assert_eq!(c.status()["state"], "paused");
-    assert_eq!(c.status()["menu"]["policy"], "restricted");
-    assert!(!c.inspecting());
-    assert!(!c.test_command("start", Some(Policy::Restricted)));
-    assert!(!c.test_command("select", Some(Policy::Full)));
-    assert!(!c.test_command("forget", None));
-    c.request();
-    assert_eq!(c.status()["state"], "paused");
-    assert!(c.test_command("resume", None));
-    assert_eq!(c.phase(), Phase::Starting);
-    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
-    c.running(Instant::now() + Duration::from_secs(900));
-    assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
-    c.with(|p| p.last_ping = SystemTime::now() - LEASE);
-    assert_eq!(c.phase(), Phase::Closing);
-}
-
-#[test]
-fn only_the_local_owner_can_forget_a_closed_shared_profile() {
-    let local = Controller::default();
-    local.profile_present(true);
-    assert!(!local.test_command("forget", None));
-    let c = Controller::shared();
-    assert!(!c.test_command("forget", None));
+    assert!(!c.test_command("sign_out", None));
     c.profile_present(true);
-    let stale = c.revision().to_string();
-    c.request();
-    assert!(!c.test_command("forget", None));
-    c.closed(None);
+    let stale = c.revision();
+    assert!(c.test_command("start", Some(Policy::Restricted)));
+    c.running();
+    c.update(Some(mail()));
+    assert!(c.test_command("select", Some(Policy::Full)));
     assert_eq!(
-        c.handle(Command::Forget { revision: stale })["accepted"],
+        c.handle(Command::SignOut {
+            revision: stale.to_string()
+        })["accepted"],
         false
     );
-    assert!(c.test_command("forget", None));
+    let revision = c.revision();
+    assert!(c.test_command("sign_out", None));
+    assert_ne!(revision, c.revision());
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
     assert!(!c.test_command("start", Some(Policy::Headers)));
     c.closed(None);
-    assert_eq!(c.phase(), Phase::Forgetting);
-    c.forgotten(false);
+    assert_eq!(c.phase(), Phase::SigningOut);
+    c.signed_out(false);
+    c.request();
+    assert_eq!(c.phase(), Phase::Closed);
     assert_eq!(c.handle(Command::Status)["saved_profile"], true);
-    assert!(c.test_command("forget", None));
-    c.forgotten(true);
+    assert!(!c.test_command("start", Some(Policy::Restricted)));
+    assert!(c.test_command("sign_out", None));
+    c.signed_out(true);
     assert_eq!(c.handle(Command::Status)["saved_profile"], false);
     assert!(c.status()["menu"].get("saved_profile").is_none());
-    assert!(Request::parse("outlook_forget", json!({})).is_none());
-    assert!(Request::parse("outlook_close", json!({"forget":true})).is_none());
+    assert!(Request::parse("outlook_sign_out", json!({})).is_none());
+    assert!(Request::parse("outlook_close", json!({"sign_out":true})).is_none());
 }

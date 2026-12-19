@@ -100,6 +100,7 @@ pub enum Failure {
     Closed,
     BrowserUnavailable,
     ProfileUnavailable,
+    SignOutFailed,
     TabChanged,
     InvalidResponse,
     AccessDenied,
@@ -123,6 +124,7 @@ impl Failure {
     pub fn detail(self) -> &'static str {
         match self {
             Self::Closed => "Use outlook_open to begin a new session.",
+            Self::SignOutFailed => "Access revoked. Retry local sign-out from the menu.",
             Self::ProfileUnavailable => "Check the dedicated Outlook profile in the local menu.",
             Self::BrowserUnavailable => "Check that Google Chrome is installed in /Applications.",
             Self::ApprovalRequired => {
@@ -162,6 +164,7 @@ pub struct Browser {
     chrome: Chrome,
     frame: String,
     world: Uuid,
+    mail_ready: bool,
     demo: bool,
 }
 impl Browser {
@@ -179,8 +182,17 @@ impl Browser {
             chrome,
             frame,
             world: Uuid::new_v4(),
+            mail_ready: false,
             demo: false,
         })
+    }
+
+    #[cfg(test)]
+    pub fn offline_saved(profile: &crate::profile::Profile) -> Self {
+        let mut browser = Self::attach(Chrome::saved(profile, true).unwrap()).unwrap();
+        browser.set_document(DEMO).unwrap();
+        browser.demo = true;
+        browser
     }
 
     pub fn start_saved(profile: &crate::profile::Profile) -> Result<Self> {
@@ -190,10 +202,22 @@ impl Browser {
         Ok(browser)
     }
 
-    // A new grant on the same tab cannot reuse any handles or search state
-    // held in the previous grant's isolated JavaScript world.
-    pub fn renew(&mut self) {
-        self.world = Uuid::new_v4();
+    // Minimize once per sign-in, never on every poll. If Microsoft needs
+    // interactive authentication again, bring back the same dedicated window.
+    pub fn follow_login(&mut self, state: &State) {
+        let ready = match state {
+            State::MailList => true,
+            State::SignIn => false,
+            _ => return,
+        };
+        if ready != self.mail_ready {
+            if !ready {
+                self.world = Uuid::new_v4();
+            }
+            // Window management is best effort. It cannot grant access.
+            let _ = self.chrome.set_minimized(ready);
+            self.mail_ready = ready;
+        }
     }
 
     pub fn start(mode: Mode, headless: bool) -> Result<Self> {

@@ -39,9 +39,7 @@ struct Entry: Decodable, Equatable {
         case "read": "Read message"
         case "start": "Open session"
         case "close": "End session"
-        case "pause": "Pause"
-        case "resume": "Resume"
-        case "forget": "Forget sign-in"
+        case "sign_out": "Sign out"
         default: Policy(rawValue: operation)?.title ?? "Change access"
         }
     }
@@ -50,13 +48,18 @@ struct Entry: Decodable, Equatable {
         case "ok": "OK"
         case "denied": "Denied"
         case "cancelled": "Cancelled"
-        case "expired": "Expired"
+        case "idle": "15 min idle"
+        case "reauth": "Sign-in required"
         default: "Error"
         }
     }
 }
 
-enum Phase: String, Decodable { case closed, requested, starting, running, closing, forgetting }
+enum Phase: String, Decodable {
+    case closed, requested, starting, running, closing, signingOut = "signing_out"
+
+    var changing: Bool { self == .starting || self == .closing || self == .signingOut }
+}
 
 struct Snapshot: Decodable, Equatable, Identifiable {
     let pid: Int32
@@ -67,29 +70,30 @@ struct Snapshot: Decodable, Equatable, Identifiable {
     let shared: Bool?
     var isShared: Bool { shared == true }
     var clientLabel: String { isShared ? "Shared HTTP" : "stdio · PID \(pid)" }
-    let accepted, paused: Bool
-    let remaining: Int?
+    let accepted: Bool
     let savedProfile: Bool?
-    var canForget: Bool { isShared && savedProfile == true && phase == .closed }
-    var expired: Bool { isShared && active && paused && remaining == nil }
+    var canSignOut: Bool {
+        active || phase == .starting || (isShared && savedProfile == true && (phase == .closed || phase == .requested))
+    }
+    var signedIn: Bool { active && state == "mail_list" }
     let state, error: String?
     let history: [Entry]
     var id: Int32 { pid }
     var active: Bool { phase == .running }
     var status: String {
-        if paused { return expired ? "Access expired" : "Paused" }
         switch phase {
         case .closed:
+            if error == "sign_out_failed" { return "Sign-out failed" }
             if error == "profile_unavailable" { return "Profile unavailable" }
             if error != nil { return "Chrome unavailable" }
-            return canForget ? "Profile saved" : "Closed"
-        case .forgetting: return "Removing profile…"
-        case .requested: return "Access requested"
+            return canSignOut ? "Profile saved" : "Signed out"
+        case .signingOut: return "Signing out…"
+        case .requested: return "Sign-in requested"
         case .starting: return "Opening…"
         case .closing: return "Closing…"
         case .running:
             switch state {
-            case "mail_list": return "Ready"
+            case "mail_list": return "Signed in"
             case "sign_in": return "Sign in via Chrome"
             case "network_error": return "Offline"
             case "outside_mail", "outside_outlook": return "Open mail in Outlook"
@@ -100,7 +104,7 @@ struct Snapshot: Decodable, Equatable, Identifiable {
 }
 
 struct Command: Encodable, Sendable {
-    enum Action: String, Encodable { case status, start, select, pause, resume, end, forget }
+    enum Action: String, Encodable { case status, start, select, end, signOut = "sign_out" }
     let action: Action
     var revision: String?
     var policy: Policy?

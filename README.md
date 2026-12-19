@@ -9,16 +9,15 @@ A local, read-only MCP server for Outlook Web on macOS. It opens a dedicated Chr
 Click the envelope. **MCP Server** shows the local connection. **Microsoft Outlook** shows the mailbox session. The server can run while the mailbox is closed.
 
 1. Choose **Permissions**. The default is **Restricted**.
-2. Select **Open Outlook…** on first use or **Allow Access…** if a profile exists. Sign in directly in the dedicated Microsoft window when prompted. Complete MFA there. Never share credentials, codes or session data with an agent.
-3. Use **Pause** to suspend access and **Resume** to restore it. **Close Window** ends shared agent access and keeps the local Chrome profile. In isolated stdio mode, **End Session** removes the temporary profile.
+2. Click **Sign In…**. Complete sign-in and MFA in the dedicated Chrome window if prompted. Never share credentials, codes or session data with an agent.
+3. When the menu shows **Signed in**, Chrome minimizes automatically. Leave that window running. You can restore it from the Dock to inspect Outlook. If Microsoft asks you to sign in again, the app brings the window back.
+4. To end access and clear the local sign-in, choose **Sign Out…** and confirm. This removes the Outlook MCP profile and its cached mail from this Mac. Other Chrome profiles and devices are unaffected.
 
-### Sign-in and agent access
+### Sign-in and permissions
 
-Shared HTTP keeps Microsoft sign-in separate from permission to read mail. The **Access** timer pauses the agent after 15 minutes without a successful data operation or 30 minutes from the grant, whichever comes first. Outlook stays open. After **Access expired**, choose **Resume** to grant access again in the same window. The agent cannot resume itself. Full Read resets to Restricted and old message IDs no longer work.
+Menu-controlled sessions have no fixed end time. The shared HTTP service keeps its dedicated profile when you quit the panel, close the Chrome window manually or restart your Mac. To use it again, click **Reconnect**. **Profile saved** means the local profile exists. Microsoft or your organization may still require sign-in or MFA under its [session policies](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-session-lifetime). The service always starts with access closed.
 
-Chrome can reuse the dedicated profile after you close the window, restart the service or restart your Mac. **Profile saved** means a local directory exists. Microsoft or your organization may still require sign-in or MFA under its [session policies](https://learn.microsoft.com/en-us/entra/identity/conditional-access/concept-session-lifetime). The service starts with agent access closed and never opens Chrome on startup.
-
-To remove the local sign-in and cached data, choose **Close Window**, then **Forget Sign-In…** and confirm. Do this before switching accounts or uninstalling. This affects only the Outlook MCP profile on this Mac. To revoke Microsoft sessions, use Microsoft's account controls. Each stdio session, demo and review continues to use a temporary profile.
+Sign out before switching accounts or uninstalling. To revoke remote sessions, use Microsoft's account controls. Each stdio session, demo and review uses a temporary profile.
 
 | Permissions | Visible headers | Search | Message text |
 | --- | --- | --- | --- |
@@ -28,13 +27,13 @@ To remove the local sign-in and cached data, choose **Close Window**, then **For
 
 In Restricted mode, check the sender, subject, date and text limit before choosing **Open and share once**. The agent immediately receives the filtered result. To inspect each result before releasing it, run a separate client with `stdio --ask-access`.
 
-**Full Read** requires confirmation in an open session. It lasts until you change permissions, pause or end the session, or the session expires. Pausing reverts Full Read to Restricted. Resuming requires a local click. An ordinary pause keeps the existing access deadline. Resuming after expiry starts a fresh grant.
+**Full Read** requires local confirmation after sign-in. It returns to **Restricted** after 15 minutes without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The window stays connected and headers remain available. **Headers Only** stays unchanged.
 
 **Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, limits, and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
 
 **Activity** shows the last eight operations, times and outcomes for the selected process. It omits addresses, subjects, queries, IDs and message text. History clears when the process exits. **Quit Outlook MCP** ends all sessions and quits the panel. The HTTP service stays available. If the panel stops responding, the server revokes active access after 15 seconds.
 
-An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. The 15-minute idle and 30-minute absolute limits close standalone stdio sessions and pause shared HTTP access. Status checks and errors do not extend access. Lists, searches and reads share a limit of six attempts per rolling minute and 30 per grant, except in the offline demo.
+An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. Lists, searches and reads share a limit of six attempts per rolling minute, except in the offline demo. Standalone stdio without the menu also has a 30-attempt limit and closes after 15 idle minutes or 30 minutes total.
 
 Search and open decisions expire after 20 seconds. Result previews expire after 45 seconds. Denial, closing a review or a timeout withholds the result and starts a 30-second cooldown. Allow at least 90 seconds for tool calls that may require reviews.
 
@@ -65,9 +64,9 @@ scripts/http-service install
 scripts/http-service status
 ```
 
-To upgrade, end the session, stop the previous service using `scripts/http-service stop` and quit the panel. Rebuild and copy the app, then run `scripts/http-service start` instead of installing again.
+To upgrade without clearing your saved sign-in, stop the previous service using `scripts/http-service stop` and quit the panel. Rebuild and copy the app, then run `scripts/http-service start` instead of installing again.
 
-The service listens only at `http://127.0.0.1:40617/mcp` and starts automatically at macOS login. A local owner action is required to open Outlook. **Stop Server** is available when the shared session is closed. **Start HTTP** restarts the installed service. The equivalent commands are `scripts/http-service stop` and `scripts/http-service start`. Stopping lasts until the next login. Use `scripts/http-service uninstall` to remove automatic startup while keeping the app, token and any saved profile.
+The service listens only at `http://127.0.0.1:40617/mcp` and starts automatically at macOS login. A local owner action is required to open Outlook. **Stop Server** disconnects all HTTP clients and keeps the sign-in profile. **Start HTTP** restarts the installed service. The equivalent commands are `scripts/http-service stop` and `scripts/http-service start`. Stopping lasts until the next login. Use `scripts/http-service uninstall` to remove automatic startup while keeping the app, token and any saved profile.
 
 ## Client Setup
 
@@ -136,9 +135,9 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `approval_required` | Wait for the owner to choose access locally. |
 | `sign_in`, `outside_outlook` | Check the sign-in window for an organization-specific redirect. |
 | `outside_mail`, `unconfirmed`, `mail_not_ready` | Open a mail folder and wait for the list. |
-| `access_denied`, `paused` | Respect the selected scope. Only the owner can change or resume access. |
+| `access_denied` | Respect the selected scope. Only the owner can change permissions. |
 | `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
-| `rate_limited` | Stop making requests. The owner can open a new session if the session budget is exhausted. |
+| `rate_limited` | Wait for the rolling limit or cooldown to clear. Standalone stdio may require a new session. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
 | `search_unavailable`, `search_unconfirmed` | Check Outlook manually and use `outlook_list_visible`. |
 | `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
@@ -150,6 +149,8 @@ The separate `smoke` and `probe` commands contact Microsoft. The first checks si
 ```sh
 scripts/check       # Rust, Swift, app build and offline Chrome
 scripts/check 5     # Five full passes
+# Exercise real window minimization with offline fictional mail
+OUTLOOK_TEST_WINDOW=1 ./cargo-local test --locked --release sign_in_minimizes -- --ignored
 cargo audit --deny warnings
 ```
 

@@ -25,7 +25,11 @@ struct Budget {
     denied: Option<Instant>,
 }
 impl Budget {
-    fn reserve(&mut self, now: Instant) -> Result<(), Failure> {
+    fn reserve(&mut self, now: Instant, persistent: bool) -> Result<(), Failure> {
+        // Long-lived menu sessions have a rolling rate limit, not a lifetime cap.
+        if persistent {
+            self.attempts.retain(|t| now.duration_since(*t) < MINUTE);
+        }
         if self.attempts.len() >= 30
             || self
                 .attempts
@@ -94,18 +98,19 @@ impl Session {
                 self.close();
                 return;
             }
-            Phase::Forgetting => {
-                let success = self.browser.is_none()
-                    && self.profile.as_ref().is_some_and(|p| p.forget().is_ok());
-                menu.forgotten(success);
+            Phase::SigningOut => {
+                // The menu already invalidated outstanding work. Wait for Chrome
+                // to exit before deleting only its dedicated local profile.
+                self.close();
+                let success = self.mode == Mode::Menu
+                    || self.profile.as_ref().is_some_and(|p| p.forget().is_ok());
+                if let Some(menu) = &self.menu {
+                    menu.signed_out(success);
+                }
                 return;
             }
             Phase::Starting => {
-                // Only an authenticated local owner action can start or renew access.
-                let opening = if let Some(mut browser) = self.browser.take() {
-                    browser.renew();
-                    Ok(browser)
-                } else if self.mode == Mode::Http {
+                let opening = if self.mode == Mode::Http {
                     let result = self
                         .profile
                         .as_ref()
@@ -128,7 +133,7 @@ impl Session {
                         self.last_poll = None;
                         self.budget = Budget::default();
                         self.access = Some(Access::Read);
-                        menu.running(self.started + IDLE);
+                        menu.running();
                     }
                     Err(e) => menu.closed(Some(e)),
                 }
@@ -136,17 +141,17 @@ impl Session {
             Phase::Running => {}
             _ => return,
         }
-        if menu.inspecting()
+        if menu.phase() == Phase::Running
             && let Some(browser) = &mut self.browser
             && self
                 .last_poll
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
         {
             let state = browser.status().ok();
-            menu.update(
-                state,
-                (self.started + MAX_SESSION).min(self.last_use + IDLE),
-            );
+            if let Some(status) = &state {
+                browser.follow_login(&status.state);
+            }
+            menu.update(state);
             self.last_poll = Some(Instant::now());
         }
     }
@@ -156,9 +161,9 @@ impl Session {
             return;
         };
         let pending = self.access.is_none();
-        // The shared controller expires grants independently of Chrome.
+        // Standalone stdio still uses a finite grant. The menu controls its own lifetime.
         if b.exited()
-            || (self.mode != Mode::Http
+            || (self.menu.is_none()
                 && (self.started.elapsed() >= MAX_SESSION
                     || self.last_use.elapsed() >= if pending { APPROVAL } else { IDLE }))
         {
@@ -194,6 +199,16 @@ impl Session {
         } else {
             self.maintain();
         }
+        let status = req.access() == Access::Status;
+        // Handle revocation first. Sign-out can finish during maintain(),
+        // which also changes the revision of an already closed session.
+        if !status && let Some(menu) = &self.menu {
+            match menu.phase() {
+                Phase::Requested => return Err(Failure::ApprovalRequired),
+                Phase::Running => {}
+                _ => return Err(Failure::Closed),
+            }
+        }
         if cancelled() {
             return Err(Failure::Cancelled);
         }
@@ -207,17 +222,9 @@ impl Session {
                 self.last_use = self.started;
             }
         }
-        let status = matches!(req, Request::Status | Request::Open | Request::Close);
         let demo = self.mode == Mode::Demo;
-        if let Some(menu) = &self.menu {
-            if status {
-                return Ok(menu.status());
-            }
-            match menu.phase() {
-                Phase::Requested => return Err(Failure::ApprovalRequired),
-                Phase::Running => {}
-                _ => return Err(Failure::Closed),
-            }
+        if status && let Some(menu) = &self.menu {
+            return Ok(menu.status());
         }
         let Some(browser) = self.browser.as_mut() else {
             if status {
@@ -250,13 +257,16 @@ impl Session {
             .map(|menu| menu.authorize(&req))
             .transpose()?;
         if !demo {
-            self.budget.reserve(Instant::now())?;
+            self.budget.reserve(Instant::now(), self.menu.is_some())?;
         }
-        let deadline = (self.started + MAX_SESSION).min(self.last_use + IDLE);
+        let deadline = self
+            .menu
+            .is_none()
+            .then(|| (self.started + MAX_SESSION).min(self.last_use + IDLE));
         let active = || {
             if cancelled() {
                 Err(Failure::Cancelled)
-            } else if Instant::now() >= deadline {
+            } else if deadline.is_some_and(|t| Instant::now() >= t) {
                 Err(Failure::Closed)
             } else {
                 Ok(())
@@ -275,7 +285,7 @@ impl Session {
                 self.last_use = Instant::now();
                 self.last_poll = None;
                 if let Some(menu) = &self.menu {
-                    menu.used((self.started + MAX_SESSION).min(self.last_use + IDLE));
+                    menu.used();
                 }
             }
             Err(Failure::ReviewDenied | Failure::ReviewExpired) => {
@@ -288,7 +298,7 @@ impl Session {
 }
 
 pub struct Worker {
-    _listener: Option<Listener>,
+    listener: Option<Listener>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -326,13 +336,16 @@ impl Queue {
 }
 impl Worker {
     #[cfg(test)]
-    pub fn offline_shared() -> (Self, Queue, Controller) {
+    pub fn offline_shared(profile: Profile) -> (Self, Queue, Controller) {
         let mut session = Session::new(Mode::Http);
         let menu = session.menu.clone().unwrap();
-        session.browser = Some(Browser::start(Mode::Demo, true).unwrap());
+        session.browser = Some(Browser::offline_saved(&profile));
+        session.profile = Some(profile);
+        menu.profile_present(true);
         session.access = Some(Access::Read);
         assert!(menu.test_command("start", Some(Policy::Restricted)));
-        menu.running(Instant::now() + IDLE);
+        menu.running();
+        session.maintain();
         let (worker, queue) = Self::start(session, None).unwrap();
         (worker, queue, menu)
     }
@@ -388,10 +401,17 @@ impl Worker {
                         Err(mpsc::RecvTimeoutError::Timeout) => session.maintain(),
                     }
                 }
+                // Complete an already accepted local sign-out even on shutdown.
+                if menu
+                    .as_ref()
+                    .is_some_and(|m| m.phase() == Phase::SigningOut)
+                {
+                    session.sync_menu();
+                }
             })?;
         Ok((
             Self {
-                _listener: listener,
+                listener,
                 stop,
                 thread: Some(thread),
             },
@@ -401,6 +421,8 @@ impl Worker {
 }
 impl Drop for Worker {
     fn drop(&mut self) {
+        // Stop accepting owner commands before the worker's final cleanup.
+        drop(self.listener.take());
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -425,7 +447,7 @@ mod tests {
         // Supply a local, synthetic session before any worker dispatch. No navigation.
         s.browser = Some(Browser::start(Mode::Demo, true).unwrap());
         s.access = Some(Access::Read);
-        menu.running(Instant::now() + IDLE);
+        menu.running();
         let list = Request::List {
             limit: 1,
             query: None,
@@ -453,29 +475,15 @@ mod tests {
                 .unwrap()
                 .contains("Project Crane")
         );
-        assert!(menu.test_command("pause", None));
-        assert_eq!(
-            s.perform(list.clone(), || false),
-            Err(Failure::AccessDenied)
-        );
-        assert_eq!(
-            s.perform(Request::Open, || false).unwrap()["state"],
-            "paused"
-        );
-        assert!(menu.test_command("resume", None));
-        assert_eq!(
-            s.perform(Request::Status, || false).unwrap()["menu"]["policy"],
-            "restricted"
-        );
-        assert!(s.perform(list, || false).is_ok());
-        assert!(menu.test_command("end", None));
-        s.maintain();
+        assert!(menu.test_command("sign_out", None));
+        assert_eq!(s.perform(list, || false), Err(Failure::Closed));
         assert!(s.browser.is_none());
         assert_eq!(menu.phase(), Phase::Closed);
     }
+
     #[test]
     #[ignore = "offline Chrome"]
-    fn expired_http_grants_keep_the_tab_and_revoke_handles_until_owner_renews() {
+    fn menu_access_outlives_the_standalone_deadline_without_keeping_full_read() {
         let mut session = Session::new(Mode::Http);
         let menu = session.menu.clone().unwrap();
         let list = Request::List {
@@ -483,46 +491,21 @@ mod tests {
             query: None,
         };
         session.browser = Some(Browser::start(Mode::Demo, true).unwrap());
+        session.access = Some(Access::Read);
         assert!(menu.test_command("start", Some(Policy::Restricted)));
+        menu.running();
         session.maintain();
-        let page = session.perform(list.clone(), || false).unwrap();
-        let old_id = page["headers"][0]["id"].as_str().unwrap().to_string();
         assert!(menu.test_command("select", Some(Policy::Full)));
-        session.last_use = Instant::now() - IDLE;
-        menu.used(session.last_use + IDLE);
-        session.last_poll = None;
-        session.maintain();
-        assert!(session.browser.is_some() && session.last_poll.is_none());
-        assert_eq!(
-            session.perform(Request::Open, || false).unwrap()["state"],
-            "paused"
-        );
-        assert_eq!(
-            session.perform(list.clone(), || false),
-            Err(Failure::AccessDenied)
-        );
-        assert!(menu.test_command("resume", None));
-        session.maintain();
-        assert_eq!(menu.status()["menu"]["policy"], "restricted");
-        assert!(session.budget.attempts.is_empty());
-        assert_eq!(
-            session.perform(
-                Request::Read {
-                    id: old_id,
-                    max_chars: 100
-                },
-                || false
-            ),
-            Err(Failure::StaleId)
-        );
+        session.started = Instant::now() - MAX_SESSION * 3;
+        session.last_use = Instant::now() - IDLE * 2;
+        menu.test_idle();
+        let status = session.perform(Request::Open, || false).unwrap();
+        assert_eq!(status["state"], "mail_list");
+        assert_eq!(status["menu"]["policy"], "restricted");
         assert_eq!(
             session.perform(list, || false).unwrap()["headers"][0]["subject"],
             "Project Crane"
         );
-        session.started = Instant::now() - MAX_SESSION;
-        menu.used(session.started + MAX_SESSION);
-        session.maintain();
-        assert_eq!(menu.status()["state"], "paused");
         assert!(session.browser.is_some());
         assert!(menu.test_command("end", None));
         session.maintain();
@@ -530,7 +513,7 @@ mod tests {
     }
 
     #[test]
-    fn only_forget_removes_the_shared_profile() {
+    fn only_sign_out_removes_the_shared_profile() {
         let home = tempfile::tempdir().unwrap();
         let mut session = Session::new(Mode::Http);
         let menu = session.menu.clone().unwrap();
@@ -540,10 +523,40 @@ mod tests {
         menu.profile_present(true);
         assert!(session.perform(Request::Close, || false).is_ok());
         assert!(path.exists());
-        assert!(menu.test_command("forget", None));
+        assert!(menu.test_command("sign_out", None));
         session.maintain();
         assert!(!path.exists());
         assert_eq!(menu.phase(), Phase::Closed);
+    }
+
+    #[test]
+    fn worker_shutdown_completes_an_accepted_sign_out() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = Session::new(Mode::Http);
+        let menu = session.menu.clone().unwrap();
+        let profile = Profile::acquire(home.path()).unwrap();
+        let path = profile.prepare().unwrap().to_owned();
+        session.profile = Some(profile);
+        menu.profile_present(true);
+        let (worker, _queue) = Worker::start(session, None).unwrap();
+        assert!(menu.test_command("sign_out", None));
+        drop(worker);
+        assert_eq!(menu.phase(), Phase::Closed);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn long_lived_budget_stays_bounded_without_locking_out_after_thirty_calls() {
+        let mut budget = Budget::default();
+        let start = Instant::now();
+        for n in 0..48 {
+            let now = start + MINUTE * n;
+            for _ in 0..6 {
+                budget.reserve(now, true).unwrap();
+            }
+            assert_eq!(budget.reserve(now, true), Err(Failure::RateLimited));
+            assert_eq!(budget.attempts.len(), 6);
+        }
     }
 
     #[test]
@@ -553,15 +566,15 @@ mod tests {
         for n in 0..5 {
             let now = start + MINUTE * n;
             for _ in 0..6 {
-                budget.reserve(now).unwrap();
+                budget.reserve(now, false).unwrap();
             }
             assert_eq!(
-                budget.reserve(now + MINUTE - Duration::from_millis(1)),
+                budget.reserve(now + MINUTE - Duration::from_millis(1), false),
                 Err(Failure::RateLimited)
             );
         }
         assert_eq!(
-            budget.reserve(start + MINUTE * 10),
+            budget.reserve(start + MINUTE * 10, false),
             Err(Failure::RateLimited)
         );
         let mut denied = Budget {
@@ -569,14 +582,18 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            denied.reserve(start + Duration::from_secs(29)),
+            denied.reserve(start + Duration::from_secs(29), false),
             Err(Failure::RateLimited)
         );
-        assert!(denied.reserve(start + Duration::from_secs(30)).is_ok());
+        assert!(
+            denied
+                .reserve(start + Duration::from_secs(30), false)
+                .is_ok()
+        );
     }
 
     #[test]
-    fn shared_status_does_not_queue_or_disclose_previous_rows_after_pause() {
+    fn shared_status_does_not_queue_or_disclose_previous_rows_after_sign_out() {
         let (sender, _rx) = mpsc::sync_channel(0);
         let menu = Controller::shared();
         let queue = Queue {
@@ -598,28 +615,22 @@ mod tests {
         };
         assert_eq!(status()["state"], "closed");
         assert!(menu.test_command("start", Some(Policy::Headers)));
-        let expiry = Instant::now() + IDLE;
-        menu.running(expiry);
-        menu.update(
-            Some(crate::browser::Status {
-                state: crate::browser::State::MailList,
-                search: true,
-                folders: true,
-                list: true,
-                rendered_rows: 17,
-            }),
-            expiry,
-        );
+        menu.running();
+        menu.update(Some(crate::browser::Status {
+            state: crate::browser::State::MailList,
+            search: true,
+            folders: true,
+            list: true,
+            rendered_rows: 17,
+        }));
         assert_eq!(status()["access"], "headers");
         assert_eq!(status()["rendered_rows"], 17);
-        assert!(menu.test_command("pause", None));
-        let paused = status();
-        assert_eq!(paused["state"], "paused");
-        assert_eq!(paused["menu"]["shared"], true);
-        assert!(paused["access"].is_null());
-        assert!(paused.get("rendered_rows").is_none());
-        assert!(menu.test_command("end", None));
-        assert_eq!(status()["state"], "closed");
+        assert!(menu.test_command("sign_out", None));
+        let closed = status();
+        assert_eq!(closed["state"], "closed");
+        assert_eq!(closed["menu"]["shared"], true);
+        assert!(closed["access"].is_null());
+        assert!(closed.get("rendered_rows").is_none());
     }
 
     #[test]

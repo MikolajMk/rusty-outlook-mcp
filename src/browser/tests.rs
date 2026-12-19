@@ -431,3 +431,51 @@ fn dedicated_profile_survives_restart_but_forget_clears_local_site_data() {
     let mut b = launch(&profile);
     assert!(b.evaluate(get, Value::Null).unwrap().is_null());
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
+    // The local GUI run exercises real macOS window state. CI runs all data
+    // operations in a headless, isolated offline browser.
+    let gui = std::env::var_os("OUTLOOK_TEST_WINDOW").is_some();
+    let mut b = Browser::blank(!gui, true).unwrap();
+    b.set_document(DEMO).unwrap();
+    b.demo = true;
+    b.follow_login(&State::SignIn);
+    b.follow_login(&State::Unconfirmed);
+    assert!(!b.mail_ready);
+    let status = b.status().unwrap();
+    assert_eq!(status.state, State::MailList);
+    b.follow_login(&status.state);
+    assert!(b.mail_ready);
+    if gui {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(b.chrome.minimized());
+    }
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(page["headers"][0]["subject"], "Project Crane");
+    let search = b.headers("search", 1, Some("Friday".into())).unwrap();
+    let id = search["headers"][0]["id"].as_str().unwrap().to_string();
+    let body = b
+        .data(Request::Read {
+            id,
+            max_chars: 1000,
+        })
+        .unwrap();
+    assert!(body["message"]["text"].as_str().unwrap().contains("Friday"));
+    if gui {
+        assert!(b.chrome.minimized());
+        b.chrome.set_minimized(false).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        b.follow_login(&State::MailList);
+        assert!(!b.chrome.minimized(), "respect a manually restored window");
+        b.chrome.set_minimized(true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(650));
+    }
+    b.follow_login(&State::SignIn);
+    assert!(!b.mail_ready);
+    if gui {
+        std::thread::sleep(std::time::Duration::from_millis(650));
+        assert!(!b.chrome.minimized());
+    }
+}

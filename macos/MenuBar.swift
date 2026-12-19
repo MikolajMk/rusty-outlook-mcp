@@ -37,8 +37,7 @@ final class MenuBar: NSObject, NSApplicationDelegate {
         let peers = model.peers
         let pending = peers.filter { $0.phase == .requested }
         let symbol = if !pending.isEmpty { "envelope.badge" }
-                     else if peers.contains(where: { $0.active && !$0.paused }) { "envelope.fill" }
-                     else if peers.contains(where: { $0.paused }) { "pause.circle" }
+                     else if peers.contains(where: \.signedIn) { "envelope.fill" }
                      else { "envelope" }
         let icon = NSImage(systemSymbolName: symbol, accessibilityDescription: "Outlook MCP")
         icon?.isTemplate = true

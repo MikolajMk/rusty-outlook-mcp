@@ -1,7 +1,7 @@
 //! Owner-only state for one server process. HTTP clients share one controller.
 //! Every policy change invalidates work already queued or awaiting approval.
 mod transport;
-use crate::browser::{Failure, Review, Status};
+use crate::browser::{Failure, Review, State, Status};
 use crate::policy::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -12,6 +12,7 @@ pub use transport::Listener;
 pub(crate) use transport::private_dir;
 use uuid::Uuid;
 
+const FULL_IDLE: Duration = Duration::from_secs(15 * 60);
 const LEASE: Duration = Duration::from_secs(15);
 const REQUEST: Duration = Duration::from_secs(300);
 
@@ -44,7 +45,7 @@ pub enum Phase {
     Starting,
     Running,
     Closing,
-    Forgetting,
+    SigningOut,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -52,10 +53,8 @@ enum Command {
     Status,
     Start { revision: String, policy: Policy },
     Select { revision: String, policy: Policy },
-    Pause { revision: String },
-    Resume { revision: String },
     End { revision: String },
-    Forget { revision: String },
+    SignOut { revision: String },
 }
 #[derive(Serialize)]
 struct Entry {
@@ -68,12 +67,13 @@ struct Panel {
     revision: Uuid,
     phase: Phase,
     policy: Policy,
-    paused: bool,
     saved_profile: bool,
     status: Option<Status>,
-    last_ping: SystemTime,
+    // On macOS Instant tracks awake time. Sleep should count towards Full
+    // Read inactivity, but a sleeping Mac does not mean the panel crashed.
+    last_ping: Option<Instant>,
     requested_until: Option<Instant>,
-    expires: Option<Instant>,
+    full_activity: Option<SystemTime>,
     history: VecDeque<Entry>,
     error: Option<Failure>,
 }
@@ -83,12 +83,11 @@ impl Default for Panel {
             revision: Uuid::new_v4(),
             phase: Phase::Closed,
             policy: Policy::default(),
-            paused: false,
             saved_profile: false,
             status: None,
-            last_ping: UNIX_EPOCH,
+            last_ping: None,
             requested_until: None,
-            expires: None,
+            full_activity: None,
             history: VecDeque::new(),
             error: None,
         }
@@ -110,42 +109,49 @@ impl Panel {
         self.revision = Uuid::new_v4();
         self.phase = phase;
     }
-    fn end(&mut self) {
-        self.change(Phase::Closing);
-        self.paused = false;
+    fn end(&mut self, phase: Phase) {
+        self.change(phase);
+        self.status = None;
+        self.full_activity = None;
         self.policy = Policy::Restricted;
     }
-    fn tick(&mut self, shared: bool) {
+    fn restrict(&mut self, outcome: &'static str) {
+        if self.policy == Policy::Full {
+            self.policy = Policy::Restricted;
+            self.full_activity = None;
+            self.change(Phase::Running);
+            self.record("restricted", outcome);
+        }
+    }
+    fn connected(&self) -> bool {
+        self.last_ping.is_some_and(|t| t.elapsed() < LEASE)
+    }
+    fn tick(&mut self) {
         if self.phase == Phase::Requested
             && self.requested_until.is_some_and(|t| Instant::now() >= t)
         {
             self.change(Phase::Closed);
         }
-        if matches!(self.phase, Phase::Starting | Phase::Running) {
-            if self.last_ping.elapsed().map_or(true, |age| age >= LEASE) {
-                self.end();
-            } else if self.expires.is_some_and(|t| Instant::now() >= t) {
-                if shared {
-                    // Retain Chrome, revoke the grant and stop browser inspection.
-                    self.pause();
-                    self.expires = None;
-                    self.record("pause", "expired");
-                } else {
-                    self.end();
-                }
-            }
+        if matches!(self.phase, Phase::Starting | Phase::Running) && !self.connected() {
+            self.end(Phase::Closing);
+        } else if self.phase == Phase::Running
+            && self.policy == Policy::Full
+            && self
+                .full_activity
+                .and_then(|t| t.elapsed().ok())
+                .is_none_or(|age| age >= FULL_IDLE)
+        {
+            // Invalidate queued and in-flight work, without touching sign-in.
+            self.restrict("idle");
         }
     }
-    fn pause(&mut self) {
-        self.paused = true;
-        self.status = None;
-        if self.policy == Policy::Full {
-            self.policy = Policy::Restricted;
-        }
-        self.change(Phase::Running);
+    fn mail_ready(&self) -> bool {
+        self.status
+            .as_ref()
+            .is_some_and(|s| s.state == State::MailList)
     }
-    fn command(&mut self, cmd: Command, shared: bool) -> bool {
-        self.last_ping = SystemTime::now();
+    fn command(&mut self, cmd: Command) -> bool {
+        self.last_ping = Some(Instant::now());
         let revision = self.revision.to_string();
         let running = self.phase == Phase::Running;
         match cmd {
@@ -155,6 +161,7 @@ impl Panel {
                 policy,
             } if r == revision
                 && matches!(self.phase, Phase::Requested | Phase::Closed)
+                && self.error != Some(Failure::SignOutFailed)
                 && policy != Policy::Full =>
             {
                 self.policy = policy;
@@ -165,8 +172,13 @@ impl Panel {
             Command::Select {
                 revision: r,
                 policy,
-            } if running && !self.paused && r == revision => {
+            } if running
+                && r == revision
+                && policy != self.policy
+                && (policy != Policy::Full || self.mail_ready()) =>
+            {
                 self.policy = policy;
+                self.full_activity = (policy == Policy::Full).then(SystemTime::now);
                 self.change(Phase::Running);
                 self.record(
                     match policy {
@@ -177,26 +189,21 @@ impl Panel {
                     "ok",
                 );
             }
-            Command::Pause { revision: r } if running && !self.paused && r == revision => {
-                self.pause();
-                self.record("pause", "ok");
-            }
-            Command::Resume { revision: r } if running && self.paused && r == revision => {
-                self.paused = false;
-                self.change(if self.expires.is_none() {
-                    Phase::Starting
-                } else {
-                    Phase::Running
-                });
-                self.record("resume", "ok");
-            }
-            Command::End { revision: r } if r == revision && self.phase != Phase::Forgetting => {
-                self.end()
-            }
-            Command::Forget { revision: r }
-                if shared && self.saved_profile && self.phase == Phase::Closed && r == revision =>
+            Command::End { revision: r }
+                if r == revision
+                    && self.phase != Phase::SigningOut
+                    && self.error != Some(Failure::SignOutFailed) =>
             {
-                self.change(Phase::Forgetting);
+                self.end(Phase::Closing)
+            }
+            Command::SignOut { revision: r }
+                if r == revision
+                    && (running
+                        || self.phase == Phase::Starting
+                        || (self.saved_profile
+                            && matches!(self.phase, Phase::Closed | Phase::Requested))) =>
+            {
+                self.end(Phase::SigningOut);
                 self.error = None;
             }
             _ => return false,
@@ -205,9 +212,8 @@ impl Panel {
     }
     fn snapshot(&self, accepted: bool) -> Value {
         json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
-            "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.status.as_ref().map(|s|&s.state),
+            "phase":self.phase,"policy":self.policy,"state":self.status.as_ref().map(|s|&s.state),
             "saved_profile":self.saved_profile,
-            "remaining":self.expires.map(|t|t.saturating_duration_since(Instant::now()).as_secs()),
             "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
     }
 }
@@ -220,12 +226,12 @@ impl Controller {
     }
     fn with<T>(&self, f: impl FnOnce(&mut Panel) -> T) -> T {
         let mut p = self.0.lock().expect("menu state");
-        p.tick(self.1);
+        p.tick();
         f(&mut p)
     }
     fn handle(&self, cmd: Command) -> Value {
         self.with(|p| {
-            let ok = p.command(cmd, self.1);
+            let ok = p.command(cmd);
             let mut snapshot = p.snapshot(ok);
             snapshot["shared"] = json!(self.1);
             snapshot
@@ -239,55 +245,56 @@ impl Controller {
     }
     pub fn request(&self) {
         self.with(|p| {
-            if p.phase == Phase::Closed {
+            if p.phase == Phase::Closed && p.error != Some(Failure::SignOutFailed) {
                 p.change(Phase::Requested);
                 p.requested_until = Some(Instant::now() + REQUEST);
                 p.error = None;
             }
         })
     }
-    pub fn running(&self, expires: Instant) {
+    pub fn running(&self) {
         self.with(|p| {
             if p.phase == Phase::Starting {
                 p.change(Phase::Running);
-                p.expires = Some(expires);
             }
         })
     }
-    pub fn update(&self, status: Option<Status>, expires: Instant) {
+    pub fn update(&self, status: Option<Status>) {
         self.with(|p| {
-            if p.phase == Phase::Running && !p.paused {
+            if p.phase == Phase::Running {
+                if status
+                    .as_ref()
+                    .is_some_and(|s| matches!(s.state, State::SignIn | State::OutsideOutlook))
+                {
+                    p.restrict("reauth");
+                }
                 p.status = status;
-                p.expires = Some(expires);
             }
         })
     }
     pub fn profile_present(&self, present: bool) {
         self.with(|p| p.saved_profile = self.1 && present);
     }
-    pub fn forgotten(&self, success: bool) {
+    pub fn signed_out(&self, success: bool) {
         self.with(|p| {
-            if p.phase == Phase::Forgetting {
+            if p.phase == Phase::SigningOut {
                 p.change(Phase::Closed);
                 p.saved_profile = !success;
-                p.error = (!success).then_some(Failure::ProfileUnavailable);
-                p.record("forget", if success { "ok" } else { "error" });
+                p.error = (!success).then_some(Failure::SignOutFailed);
+                p.record("sign_out", if success { "ok" } else { "error" });
             }
         });
     }
-    pub fn inspecting(&self) -> bool {
-        self.with(|p| p.phase == Phase::Running && !p.paused)
-    }
-    pub fn used(&self, deadline: Instant) {
+    pub fn used(&self) {
         self.with(|p| {
-            if p.phase == Phase::Running && !p.paused {
-                p.expires = Some(deadline);
+            if p.phase == Phase::Running && p.policy == Policy::Full {
+                p.full_activity = Some(SystemTime::now());
             }
         });
     }
     pub fn closed(&self, error: Option<Failure>) {
         self.with(|p| {
-            if p.phase == Phase::Forgetting {
+            if p.phase == Phase::SigningOut || p.error == Some(Failure::SignOutFailed) {
                 return;
             }
             if p.phase != Phase::Closed {
@@ -313,31 +320,37 @@ impl Controller {
             let mut reply = match p.phase {
                 Phase::Requested => json!({"state":"approval_required"}),
                 Phase::Starting => json!({"state":"starting"}),
-                Phase::Closed | Phase::Closing | Phase::Forgetting => json!({"state":"closed"}),
-                Phase::Running if p.paused => json!({"state":"paused"}),
+                Phase::Closed | Phase::Closing | Phase::SigningOut => json!({"state":"closed"}),
                 Phase::Running => match &p.status {
                     Some(status) => json!(status),
                     None => json!({"state":"unconfirmed"}),
                 },
             };
-            reply["access"] = match (p.phase, p.paused, p.policy) {
-                (Phase::Running, false, Policy::Headers) => json!("headers"),
-                (Phase::Running, false, _) => json!("read"),
+            reply["access"] = match (p.phase, p.mail_ready(), p.policy) {
+                (Phase::Running, true, Policy::Headers) => json!("headers"),
+                (Phase::Running, true, _) => json!("read"),
                 _ => Value::Null,
             };
             reply["demo"] = json!(false);
             reply["version"] = json!(env!("CARGO_PKG_VERSION"));
-            reply["menu"] = json!({"policy":p.policy,"paused":p.paused,"phase":p.phase,"shared":self.1,
-                "connected":p.last_ping.elapsed().is_ok_and(|age|age<LEASE)});
+            reply["menu"] = json!({"policy":p.policy,"phase":p.phase,"shared":self.1,
+                "connected":p.connected()});
             reply
         })
     }
     pub fn authorize(&self, req: &Request) -> Result<Policy, Failure> {
         self.with(|p| {
-            if p.phase != Phase::Running || p.paused || !p.policy.allows(req) {
+            if p.phase != Phase::Running || !p.policy.allows(req) {
                 return Err(Failure::AccessDenied);
             }
-            Ok(p.policy)
+            match p.status.as_ref().map(|s| &s.state) {
+                Some(State::MailList) => Ok(p.policy),
+                Some(State::SignIn) => Err(Failure::SignIn),
+                Some(State::OutsideOutlook) => Err(Failure::OutsideOutlook),
+                Some(State::OutsideMail) => Err(Failure::OutsideMail),
+                Some(State::NetworkError) => Err(Failure::NetworkError),
+                Some(State::Unconfirmed) | None => Err(Failure::MailNotReady),
+            }
         })
     }
     pub fn history(&self, request: &Request, result: &Result<Value, Failure>) {
@@ -354,6 +367,11 @@ impl Controller {
             Err(_) => "error",
         };
         self.with(|p| p.record(op, outcome))
+    }
+
+    #[cfg(test)]
+    pub fn test_idle(&self) {
+        self.with(|p| p.full_activity = Some(SystemTime::now() - FULL_IDLE));
     }
 
     #[cfg(test)]

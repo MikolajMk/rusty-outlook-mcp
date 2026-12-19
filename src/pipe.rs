@@ -20,6 +20,8 @@ pub(super) struct Chrome {
     tx: UnixStream,
     id: u64,
     session: String,
+    target: String,
+    headless: bool,
 }
 
 impl Chrome {
@@ -105,6 +107,9 @@ impl Chrome {
             .stderr(Stdio::null());
         if headless {
             cmd.arg("--headless=new");
+        } else {
+            // The minimized mailbox still needs bounded search and read timers.
+            cmd.arg("--disable-background-timer-throttling");
         }
         cmd.arg("about:blank");
         // SAFETY: the child performs only async-signal-safe dup2 before exec.
@@ -125,6 +130,8 @@ impl Chrome {
             tx,
             id: 0,
             session: String::new(),
+            target: String::new(),
+            headless,
         };
         let deadline = Instant::now() + Duration::from_secs(12);
         loop {
@@ -140,6 +147,7 @@ impl Chrome {
                     "Target.attachToTarget",
                     json!({"targetId":id,"flatten":true}),
                 )?;
+                browser.target = id.to_owned();
                 browser.session = attached["sessionId"]
                     .as_str()
                     .ok_or_else(|| io::Error::other("No Chrome session"))?
@@ -163,6 +171,41 @@ impl Chrome {
             }
             std::thread::sleep(Duration::from_millis(100));
         }
+    }
+
+    // Resolve only the attached tab in this private Chrome process. Using the
+    // system's frontmost window here could minimize an unrelated browser.
+    pub fn set_minimized(&mut self, minimize: bool) -> io::Result<()> {
+        if self.headless {
+            return Ok(());
+        }
+        let window = self.call(
+            "Browser.getWindowForTarget",
+            json!({"targetId": self.target}),
+        )?;
+        let id = window["windowId"]
+            .as_i64()
+            .ok_or_else(|| io::Error::other("Missing Chrome window"))?;
+        let current = window["bounds"]["windowState"].as_str();
+        if (current == Some("minimized")) == minimize {
+            return Ok(());
+        }
+        let state = if minimize { "minimized" } else { "normal" };
+        self.call(
+            "Browser.setWindowBounds",
+            json!({"windowId":id, "bounds":{"windowState":state}}),
+        )?;
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub fn minimized(&mut self) -> bool {
+        self.call(
+            "Browser.getWindowForTarget",
+            json!({"targetId": self.target}),
+        )
+        .unwrap()["bounds"]["windowState"]
+            == "minimized"
     }
 
     pub(super) fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {
