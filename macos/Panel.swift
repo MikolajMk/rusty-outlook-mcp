@@ -8,7 +8,7 @@ struct Panel: View {
         guard let peer else { return .secondary }
         if peer.error != nil || peer.state == "network_error" { return .red }
         if peer.paused || peer.phase == .requested || peer.state == "sign_in" { return .orange }
-        if peer.phase == .starting || peer.phase == .closing { return .blue }
+        if peer.phase == .starting || peer.phase == .closing || peer.phase == .forgetting { return .blue }
         return peer.active && peer.state == "mail_list" ? .green : .secondary
     }
 
@@ -123,24 +123,27 @@ struct Panel: View {
                 HStack(spacing: 8) {
                     if peer.active {
                         if let seconds = peer.remaining {
-                            Label(String(format: "%d:%02d", seconds / 60, seconds % 60), systemImage: "timer")
+                            let time = String(format: "%d:%02d", seconds / 60, seconds % 60)
+                            Text(peer.isShared ? "Access \(time)" : "Session \(time)")
                                 .font(.system(size: 12)).monospacedDigit().foregroundStyle(.secondary)
-                                .help("Time until the session closes")
+                                .help(peer.isShared ? "Time until agent access pauses" : "Time until the session closes")
                         }
                         Spacer(minLength: 2)
                         Button(peer.paused ? "Resume" : "Pause") {
                             model.send(peer.paused ? .resume : .pause, to: peer)
                         }
-                        Button("End Session", role: .destructive) { model.send(.end, to: peer) }
-                            .help(peer.isShared ? "End access for all HTTP clients" : "End this session")
-                    } else if peer.phase == .starting || peer.phase == .closing {
+                        Button(peer.isShared ? "Close Window" : "End Session", role: .destructive) { model.send(.end, to: peer) }
+                            .help(peer.isShared ? "End access for all HTTP clients and keep the local profile" : "End this session")
+                    } else if peer.phase == .starting || peer.phase == .closing || peer.phase == .forgetting {
                         ProgressView().controlSize(.small)
                     } else {
                         if peer.phase == .requested {
                             Button("Deny") { model.send(.end, to: peer) }
+                        } else if peer.canForget {
+                            Button("Forget Sign-In…") { model.forgetSignIn(peer) }
                         }
                         Spacer()
-                        Button("Open Outlook…") { model.send(.start, to: peer, policy: model.choice) }
+                        Button(peer.savedProfile == true ? "Allow Access…" : "Open Outlook…") { model.send(.start, to: peer, policy: model.choice) }
                             .buttonStyle(.borderedProminent)
                             .help(peer.isShared ? "Start a shared session for all HTTP clients" : "Start a private session")
                     }
@@ -201,7 +204,7 @@ struct Panel: View {
                 }
                 .buttonStyle(.plain)
                 .accessibilityAddTraits(selected ? .isSelected : [])
-                .disabled(locked || model.busy || peer?.paused == true || peer?.phase == .starting || peer?.phase == .closing)
+                .disabled(locked || model.busy || peer?.paused == true || peer?.phase == .starting || peer?.phase == .closing || peer?.phase == .forgetting)
             }
         }
     }

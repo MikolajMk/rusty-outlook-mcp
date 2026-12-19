@@ -184,3 +184,60 @@ fn mode_matrix_uses_only_the_required_reviews_on_fictional_messages() {
         assert_eq!(prompts, expected);
     }
 }
+
+#[test]
+fn shared_expiry_revokes_access_without_regrant_or_heartbeat_bypass() {
+    let c = Controller::shared();
+    assert!(c.test_command("start", Some(Policy::Restricted)));
+    c.running(Instant::now() + Duration::from_secs(900));
+    assert!(c.test_command("select", Some(Policy::Full)));
+    let revision = c.revision();
+    c.with(|p| p.expires = Some(Instant::now()));
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+    assert_ne!(c.revision(), revision);
+    assert_eq!(c.status()["state"], "paused");
+    assert_eq!(c.status()["menu"]["policy"], "restricted");
+    assert!(!c.inspecting());
+    assert!(!c.test_command("start", Some(Policy::Restricted)));
+    assert!(!c.test_command("select", Some(Policy::Full)));
+    assert!(!c.test_command("forget", None));
+    c.request();
+    assert_eq!(c.status()["state"], "paused");
+    assert!(c.test_command("resume", None));
+    assert_eq!(c.phase(), Phase::Starting);
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+    c.running(Instant::now() + Duration::from_secs(900));
+    assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
+    c.with(|p| p.last_ping = SystemTime::now() - LEASE);
+    assert_eq!(c.phase(), Phase::Closing);
+}
+
+#[test]
+fn only_the_local_owner_can_forget_a_closed_shared_profile() {
+    let local = Controller::default();
+    local.profile_present(true);
+    assert!(!local.test_command("forget", None));
+    let c = Controller::shared();
+    assert!(!c.test_command("forget", None));
+    c.profile_present(true);
+    let stale = c.revision().to_string();
+    c.request();
+    assert!(!c.test_command("forget", None));
+    c.closed(None);
+    assert_eq!(
+        c.handle(Command::Forget { revision: stale })["accepted"],
+        false
+    );
+    assert!(c.test_command("forget", None));
+    assert!(!c.test_command("start", Some(Policy::Headers)));
+    c.closed(None);
+    assert_eq!(c.phase(), Phase::Forgetting);
+    c.forgotten(false);
+    assert_eq!(c.handle(Command::Status)["saved_profile"], true);
+    assert!(c.test_command("forget", None));
+    c.forgotten(true);
+    assert_eq!(c.handle(Command::Status)["saved_profile"], false);
+    assert!(c.status()["menu"].get("saved_profile").is_none());
+    assert!(Request::parse("outlook_forget", json!({})).is_none());
+    assert!(Request::parse("outlook_close", json!({"forget":true})).is_none());
+}

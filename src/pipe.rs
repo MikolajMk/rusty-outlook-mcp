@@ -1,4 +1,4 @@
-//! Private, bounded Chrome DevTools pipe. No listening socket or existing browser profile.
+//! Private, bounded Chrome DevTools pipe. No network listener or personal Chrome profile.
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use serde_json::{Value, json};
 use std::io::{self, BufRead, BufReader, Write};
@@ -15,7 +15,7 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(12);
 
 pub(super) struct Chrome {
     child: Child,
-    _profile: tempfile::TempDir,
+    _temporary: Option<tempfile::TempDir>,
     rx: BufReader<UnixStream>,
     tx: UnixStream,
     id: u64,
@@ -24,10 +24,35 @@ pub(super) struct Chrome {
 
 impl Chrome {
     pub fn open(headless: bool, offline: bool) -> io::Result<Self> {
-        let profile = tempfile::Builder::new()
-            .prefix("outlook-probe-")
-            .permissions(std::fs::Permissions::from_mode(0o700))
-            .tempdir()?;
+        Self::launch(headless, offline, None)
+    }
+
+    pub fn saved(profile: &crate::profile::Profile, offline: bool) -> io::Result<Self> {
+        Self::launch(offline, offline, Some(profile))
+    }
+
+    fn launch(
+        headless: bool,
+        offline: bool,
+        saved: Option<&crate::profile::Profile>,
+    ) -> io::Result<Self> {
+        let temporary = if saved.is_none() {
+            Some(
+                tempfile::Builder::new()
+                    .prefix("outlook-probe-")
+                    .permissions(std::fs::Permissions::from_mode(0o700))
+                    .tempdir()?,
+            )
+        } else {
+            None
+        };
+        let dir = match saved {
+            Some(store) => store.prepare()?,
+            None => temporary
+                .as_ref()
+                .expect("private temporary profile")
+                .path(),
+        };
         let (tx, input) = UnixStream::pair()?;
         let (rx, output) = UnixStream::pair()?;
         // Chrome's inherited pipe uses fds 3 and 4. Move our source fds above both.
@@ -58,7 +83,12 @@ impl Chrome {
                 "--disable-component-update",
             ]);
         }
-        cmd.arg(format!("--user-data-dir={}", profile.path().display()))
+        if temporary.is_some() {
+            cmd.arg("--incognito");
+        }
+        let mut data_dir = std::ffi::OsString::from("--user-data-dir=");
+        data_dir.push(dir);
+        cmd.arg(data_dir)
             .args([
                 "--no-first-run",
                 "--no-default-browser-check",
@@ -69,7 +99,6 @@ impl Chrome {
                 "--disable-notifications",
                 "--disable-extensions",
                 "--remote-debugging-pipe",
-                "--incognito",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -91,7 +120,7 @@ impl Chrome {
         drop(cmd); // Release the parent copies of Chrome’s pipe ends.
         let mut browser = Self {
             child,
-            _profile: profile,
+            _temporary: temporary,
             rx: BufReader::new(rx),
             tx,
             id: 0,
@@ -115,7 +144,7 @@ impl Chrome {
                     .as_str()
                     .ok_or_else(|| io::Error::other("No Chrome session"))?
                     .to_owned();
-                // Chrome's startup incognito tab is not a CDP-created context.
+                // Chrome's startup tab is not a CDP-created context.
                 // Apply the denial both to the browser and the attached page.
                 browser.call("Browser.setDownloadBehavior", json!({"behavior":"deny"}))?;
                 browser.call("Page.setDownloadBehavior", json!({"behavior":"deny"}))?;

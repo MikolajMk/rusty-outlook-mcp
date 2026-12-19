@@ -51,11 +51,21 @@ struct MenuTests {
         let closed = try changing(["phase": "closed", "state": NSNull(), "history": []])
         let requested = try changing(["phase": "requested", "state": NSNull()])
         let full = try changing(["policy": "full"])
-        for state in ["offline", "closed", "requested", "active", "full", "permissions", "activity", "empty",
+        let saved = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true])
+        let expired = try changing(["paused": true, "remaining": NSNull(), "saved_profile": true])
+        let removing = try changing(["phase": "forgetting", "saved_profile": true])
+        precondition(saved.canForget && saved.status == "Profile saved")
+        precondition(expired.expired && expired.status == "Access expired")
+        precondition(!expired.canForget && !removing.canForget && !local.canForget)
+        precondition(!closed.canForget && !session.canForget)
+        for state in ["saved", "expired", "forgetting", "offline", "closed", "requested", "active", "full", "permissions", "activity", "empty",
                       "multiple", "setup", "stdio", "paused", "dark"] {
             model.peers = [session]
             model.follow(42)
             switch state {
+            case "saved": model.peers = [saved]
+            case "expired": model.peers = [expired]
+            case "forgetting": model.peers = [removing]
             case "offline": model.peers = []
             case "closed": model.peers = [closed]
             case "requested": model.peers = [requested]

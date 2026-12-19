@@ -41,6 +41,7 @@ struct Entry: Decodable, Equatable {
         case "close": "End session"
         case "pause": "Pause"
         case "resume": "Resume"
+        case "forget": "Forget sign-in"
         default: Policy(rawValue: operation)?.title ?? "Change access"
         }
     }
@@ -55,7 +56,7 @@ struct Entry: Decodable, Equatable {
     }
 }
 
-enum Phase: String, Decodable { case closed, requested, starting, running, closing }
+enum Phase: String, Decodable { case closed, requested, starting, running, closing, forgetting }
 
 struct Snapshot: Decodable, Equatable, Identifiable {
     let pid: Int32
@@ -68,14 +69,21 @@ struct Snapshot: Decodable, Equatable, Identifiable {
     var clientLabel: String { isShared ? "Shared HTTP" : "stdio · PID \(pid)" }
     let accepted, paused: Bool
     let remaining: Int?
+    let savedProfile: Bool?
+    var canForget: Bool { isShared && savedProfile == true && phase == .closed }
+    var expired: Bool { isShared && active && paused && remaining == nil }
     let state, error: String?
     let history: [Entry]
     var id: Int32 { pid }
     var active: Bool { phase == .running }
     var status: String {
-        if paused { return "Paused" }
+        if paused { return expired ? "Access expired" : "Paused" }
         switch phase {
-        case .closed: return error == nil ? "Closed" : "Chrome unavailable"
+        case .closed:
+            if error == "profile_unavailable" { return "Profile unavailable" }
+            if error != nil { return "Chrome unavailable" }
+            return canForget ? "Profile saved" : "Closed"
+        case .forgetting: return "Removing profile…"
         case .requested: return "Access requested"
         case .starting: return "Opening…"
         case .closing: return "Closing…"
@@ -92,7 +100,7 @@ struct Snapshot: Decodable, Equatable, Identifiable {
 }
 
 struct Command: Encodable, Sendable {
-    enum Action: String, Encodable { case status, start, select, pause, resume, end }
+    enum Action: String, Encodable { case status, start, select, pause, resume, end, forget }
     let action: Action
     var revision: String?
     var policy: Policy?

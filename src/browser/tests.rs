@@ -383,3 +383,51 @@ fn english_interface_still_recognizes_polish_outlook_controls() {
     assert!(status.list && status.search);
     assert_eq!(status.rendered_rows, 0);
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn dedicated_profile_survives_restart_but_forget_clears_local_site_data() {
+    // Offline file storage proves the Chrome profile is reusable without
+    // touching a real account, signing in, or inspecting any cookies.
+    let home = tempfile::tempdir().unwrap();
+    let fixture = home.path().join("offline.html");
+    std::fs::write(&fixture, "<!doctype html><title>Local fixture</title>").unwrap();
+    let launch = |profile: &crate::profile::Profile| {
+        let chrome = Chrome::saved(profile, true).unwrap();
+        let mut b = Browser::attach(chrome).unwrap();
+        b.chrome
+            .call(
+                "Page.navigate",
+                json!({"url":format!("file://{}", fixture.display())}),
+            )
+            .unwrap();
+        for _ in 0..100 {
+            if b.evaluate("function(){return document.title}", Value::Null)
+                == Ok(json!("Local fixture"))
+            {
+                return b;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        panic!("Offline fixture did not load");
+    };
+    let get = "function(){return localStorage.getItem('outlook-mcp-offline-fixture')}";
+    {
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let mut b = launch(&profile);
+        assert!(b.evaluate(get, Value::Null).unwrap().is_null());
+        b.evaluate(
+            "function(){localStorage.setItem('outlook-mcp-offline-fixture','saved');return true}",
+            Value::Null,
+        )
+        .unwrap();
+    }
+    let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+    {
+        let mut b = launch(&profile);
+        assert_eq!(b.evaluate(get, Value::Null).unwrap(), "saved");
+    }
+    profile.forget().unwrap();
+    let mut b = launch(&profile);
+    assert!(b.evaluate(get, Value::Null).unwrap().is_null());
+}

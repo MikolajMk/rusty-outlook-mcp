@@ -5,6 +5,7 @@ mod menu;
 mod pipe;
 mod policy;
 mod privacy;
+mod profile;
 mod session;
 
 use browser::{Browser, State};

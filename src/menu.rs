@@ -44,6 +44,7 @@ pub enum Phase {
     Starting,
     Running,
     Closing,
+    Forgetting,
 }
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
@@ -54,6 +55,7 @@ enum Command {
     Pause { revision: String },
     Resume { revision: String },
     End { revision: String },
+    Forget { revision: String },
 }
 #[derive(Serialize)]
 struct Entry {
@@ -67,6 +69,7 @@ struct Panel {
     phase: Phase,
     policy: Policy,
     paused: bool,
+    saved_profile: bool,
     status: Option<Status>,
     last_ping: SystemTime,
     requested_until: Option<Instant>,
@@ -81,6 +84,7 @@ impl Default for Panel {
             phase: Phase::Closed,
             policy: Policy::default(),
             paused: false,
+            saved_profile: false,
             status: None,
             last_ping: UNIX_EPOCH,
             requested_until: None,
@@ -111,21 +115,36 @@ impl Panel {
         self.paused = false;
         self.policy = Policy::Restricted;
     }
-    fn tick(&mut self) {
+    fn tick(&mut self, shared: bool) {
         if self.phase == Phase::Requested
             && self.requested_until.is_some_and(|t| Instant::now() >= t)
         {
             self.change(Phase::Closed);
         }
-        if matches!(self.phase, Phase::Starting | Phase::Running)
-            && (self.last_ping.elapsed().map_or(true, |age| age >= LEASE)
-                || self.expires.is_some_and(|t| Instant::now() >= t))
-        {
-            self.end();
+        if matches!(self.phase, Phase::Starting | Phase::Running) {
+            if self.last_ping.elapsed().map_or(true, |age| age >= LEASE) {
+                self.end();
+            } else if self.expires.is_some_and(|t| Instant::now() >= t) {
+                if shared {
+                    // Retain Chrome, revoke the grant and stop browser inspection.
+                    self.pause();
+                    self.expires = None;
+                    self.record("pause", "expired");
+                } else {
+                    self.end();
+                }
+            }
         }
     }
-    fn command(&mut self, cmd: Command) -> bool {
-        self.tick();
+    fn pause(&mut self) {
+        self.paused = true;
+        self.status = None;
+        if self.policy == Policy::Full {
+            self.policy = Policy::Restricted;
+        }
+        self.change(Phase::Running);
+    }
+    fn command(&mut self, cmd: Command, shared: bool) -> bool {
         self.last_ping = SystemTime::now();
         let revision = self.revision.to_string();
         let running = self.phase == Phase::Running;
@@ -159,19 +178,27 @@ impl Panel {
                 );
             }
             Command::Pause { revision: r } if running && !self.paused && r == revision => {
-                self.paused = true;
-                if self.policy == Policy::Full {
-                    self.policy = Policy::Restricted;
-                }
-                self.change(Phase::Running);
+                self.pause();
                 self.record("pause", "ok");
             }
             Command::Resume { revision: r } if running && self.paused && r == revision => {
                 self.paused = false;
-                self.change(Phase::Running);
+                self.change(if self.expires.is_none() {
+                    Phase::Starting
+                } else {
+                    Phase::Running
+                });
                 self.record("resume", "ok");
             }
-            Command::End { revision: r } if r == revision => self.end(),
+            Command::End { revision: r } if r == revision && self.phase != Phase::Forgetting => {
+                self.end()
+            }
+            Command::Forget { revision: r }
+                if shared && self.saved_profile && self.phase == Phase::Closed && r == revision =>
+            {
+                self.change(Phase::Forgetting);
+                self.error = None;
+            }
             _ => return false,
         }
         true
@@ -179,6 +206,7 @@ impl Panel {
     fn snapshot(&self, accepted: bool) -> Value {
         json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
             "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.status.as_ref().map(|s|&s.state),
+            "saved_profile":self.saved_profile,
             "remaining":self.expires.map(|t|t.saturating_duration_since(Instant::now()).as_secs()),
             "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
     }
@@ -192,12 +220,12 @@ impl Controller {
     }
     fn with<T>(&self, f: impl FnOnce(&mut Panel) -> T) -> T {
         let mut p = self.0.lock().expect("menu state");
-        p.tick();
+        p.tick(self.1);
         f(&mut p)
     }
     fn handle(&self, cmd: Command) -> Value {
         self.with(|p| {
-            let ok = p.command(cmd);
+            let ok = p.command(cmd, self.1);
             let mut snapshot = p.snapshot(ok);
             snapshot["shared"] = json!(self.1);
             snapshot
@@ -228,20 +256,47 @@ impl Controller {
     }
     pub fn update(&self, status: Option<Status>, expires: Instant) {
         self.with(|p| {
-            if p.phase == Phase::Running {
+            if p.phase == Phase::Running && !p.paused {
                 p.status = status;
                 p.expires = Some(expires);
             }
         })
     }
+    pub fn profile_present(&self, present: bool) {
+        self.with(|p| p.saved_profile = self.1 && present);
+    }
+    pub fn forgotten(&self, success: bool) {
+        self.with(|p| {
+            if p.phase == Phase::Forgetting {
+                p.change(Phase::Closed);
+                p.saved_profile = !success;
+                p.error = (!success).then_some(Failure::ProfileUnavailable);
+                p.record("forget", if success { "ok" } else { "error" });
+            }
+        });
+    }
+    pub fn inspecting(&self) -> bool {
+        self.with(|p| p.phase == Phase::Running && !p.paused)
+    }
+    pub fn used(&self, deadline: Instant) {
+        self.with(|p| {
+            if p.phase == Phase::Running && !p.paused {
+                p.expires = Some(deadline);
+            }
+        });
+    }
     pub fn closed(&self, error: Option<Failure>) {
         self.with(|p| {
+            if p.phase == Phase::Forgetting {
+                return;
+            }
             if p.phase != Phase::Closed {
                 p.record("close", if error.is_some() { "error" } else { "ok" });
             }
             let history = std::mem::take(&mut p.history);
             *p = Panel {
                 history,
+                saved_profile: p.saved_profile,
                 last_ping: p.last_ping,
                 error,
                 ..Default::default()
@@ -258,7 +313,7 @@ impl Controller {
             let mut reply = match p.phase {
                 Phase::Requested => json!({"state":"approval_required"}),
                 Phase::Starting => json!({"state":"starting"}),
-                Phase::Closed | Phase::Closing => json!({"state":"closed"}),
+                Phase::Closed | Phase::Closing | Phase::Forgetting => json!({"state":"closed"}),
                 Phase::Running if p.paused => json!({"state":"paused"}),
                 Phase::Running => match &p.status {
                     Some(status) => json!(status),

@@ -86,7 +86,7 @@ final class MenuModel: ObservableObject {
             let result = await control.request(peer.pid, cmd)
             if let result, result.accepted {
                 if let index = peers.firstIndex(where: { $0.pid == peer.pid }) { peers[index] = result }
-                if action == .end { choice = .restricted }
+                if action == .end || action == .forget { choice = .restricted }
             } else {
                 warning = "Session changed. Check permissions."
             }
@@ -112,6 +112,18 @@ final class MenuModel: ObservableObject {
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         send(.select, to: peer, policy: mode)
+    }
+
+    func forgetSignIn(_ peer: Snapshot) {
+        guard peer.canForget, !busy else { return }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Forget the Outlook sign-in?"
+        alert.informativeText = "This deletes the local Outlook MCP profile and cached mail on this Mac. Other Chrome profiles and devices are unaffected."
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Forget Sign-In")
+        guard alert.runModal() == .alertSecondButtonReturn else { return }
+        send(.forget, to: peer)
     }
 
     func setHTTP(running: Bool) {

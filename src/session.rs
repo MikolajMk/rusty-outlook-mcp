@@ -3,6 +3,7 @@
 use crate::browser::{Browser, Failure};
 use crate::menu::{Controller, Listener, Phase, Policy};
 use crate::policy::{Access, Mode, Request};
+use crate::profile::Profile;
 use serde_json::{Value, json};
 use std::sync::{
     Arc,
@@ -53,6 +54,7 @@ struct Session {
     menu: Option<Controller>,
     last_poll: Option<Instant>,
     browser: Option<Browser>,
+    profile: Option<Profile>,
     access: Option<Access>,
     started: Instant,
     last_use: Instant,
@@ -69,6 +71,7 @@ impl Session {
             },
             last_poll: None,
             browser: None,
+            profile: None,
             access: None,
             started: Instant::now(),
             last_use: Instant::now(),
@@ -76,13 +79,13 @@ impl Session {
         }
     }
     fn close(&mut self) {
-        if let Some(menu) = &self.menu {
-            menu.closed(None);
-        }
         self.last_poll = None;
         self.access = None;
         self.browser = None;
         self.budget = Budget::default();
+        if let Some(menu) = &self.menu {
+            menu.closed(None);
+        }
     }
     fn sync_menu(&mut self) {
         let Some(menu) = &self.menu else { return };
@@ -91,13 +94,39 @@ impl Session {
                 self.close();
                 return;
             }
+            Phase::Forgetting => {
+                let success = self.browser.is_none()
+                    && self.profile.as_ref().is_some_and(|p| p.forget().is_ok());
+                menu.forgotten(success);
+                return;
+            }
             Phase::Starting => {
-                // Only an authenticated local menu action can reach this branch.
-                match Browser::start(Mode::Status, false) {
+                // Only an authenticated local owner action can start or renew access.
+                let opening = if let Some(mut browser) = self.browser.take() {
+                    browser.renew();
+                    Ok(browser)
+                } else if self.mode == Mode::Http {
+                    let result = self
+                        .profile
+                        .as_ref()
+                        .ok_or(Failure::ProfileUnavailable)
+                        .and_then(Browser::start_saved);
+                    menu.profile_present(
+                        self.profile
+                            .as_ref()
+                            .is_some_and(|p| matches!(p.exists(), Ok(true))),
+                    );
+                    result
+                } else {
+                    Browser::start(Mode::Status, false)
+                };
+                match opening {
                     Ok(browser) => {
                         self.browser = Some(browser);
                         self.started = Instant::now();
                         self.last_use = self.started;
+                        self.last_poll = None;
+                        self.budget = Budget::default();
                         self.access = Some(Access::Read);
                         menu.running(self.started + IDLE);
                     }
@@ -107,7 +136,8 @@ impl Session {
             Phase::Running => {}
             _ => return,
         }
-        if let Some(browser) = &mut self.browser
+        if menu.inspecting()
+            && let Some(browser) = &mut self.browser
             && self
                 .last_poll
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
@@ -126,9 +156,11 @@ impl Session {
             return;
         };
         let pending = self.access.is_none();
-        if self.started.elapsed() >= MAX_SESSION
-            || self.last_use.elapsed() >= if pending { APPROVAL } else { IDLE }
-            || b.exited()
+        // The shared controller expires grants independently of Chrome.
+        if b.exited()
+            || (self.mode != Mode::Http
+                && (self.started.elapsed() >= MAX_SESSION
+                    || self.last_use.elapsed() >= if pending { APPROVAL } else { IDLE }))
         {
             self.close();
             return;
@@ -242,6 +274,9 @@ impl Session {
             Ok(_) => {
                 self.last_use = Instant::now();
                 self.last_poll = None;
+                if let Some(menu) = &self.menu {
+                    menu.used((self.started + MAX_SESSION).min(self.last_use + IDLE));
+                }
             }
             Err(Failure::ReviewDenied | Failure::ReviewExpired) => {
                 self.budget.denied = Some(Instant::now());
@@ -303,7 +338,16 @@ impl Worker {
     }
 
     pub fn spawn(mode: Mode) -> std::io::Result<(Self, Queue)> {
-        let session = Session::new(mode);
+        let mut session = Session::new(mode);
+        if mode == Mode::Http {
+            let home =
+                std::env::var_os("HOME").ok_or_else(|| std::io::Error::other("Missing home"))?;
+            let profile = Profile::acquire(std::path::Path::new(&home))?;
+            if let Some(menu) = &session.menu {
+                menu.profile_present(profile.exists()?);
+            }
+            session.profile = Some(profile);
+        }
         let listener = session.menu.clone().map(Listener::start).transpose()?;
         Self::start(session, listener)
     }
@@ -429,6 +473,79 @@ mod tests {
         assert!(s.browser.is_none());
         assert_eq!(menu.phase(), Phase::Closed);
     }
+    #[test]
+    #[ignore = "offline Chrome"]
+    fn expired_http_grants_keep_the_tab_and_revoke_handles_until_owner_renews() {
+        let mut session = Session::new(Mode::Http);
+        let menu = session.menu.clone().unwrap();
+        let list = Request::List {
+            limit: 1,
+            query: None,
+        };
+        session.browser = Some(Browser::start(Mode::Demo, true).unwrap());
+        assert!(menu.test_command("start", Some(Policy::Restricted)));
+        session.maintain();
+        let page = session.perform(list.clone(), || false).unwrap();
+        let old_id = page["headers"][0]["id"].as_str().unwrap().to_string();
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        session.last_use = Instant::now() - IDLE;
+        menu.used(session.last_use + IDLE);
+        session.last_poll = None;
+        session.maintain();
+        assert!(session.browser.is_some() && session.last_poll.is_none());
+        assert_eq!(
+            session.perform(Request::Open, || false).unwrap()["state"],
+            "paused"
+        );
+        assert_eq!(
+            session.perform(list.clone(), || false),
+            Err(Failure::AccessDenied)
+        );
+        assert!(menu.test_command("resume", None));
+        session.maintain();
+        assert_eq!(menu.status()["menu"]["policy"], "restricted");
+        assert!(session.budget.attempts.is_empty());
+        assert_eq!(
+            session.perform(
+                Request::Read {
+                    id: old_id,
+                    max_chars: 100
+                },
+                || false
+            ),
+            Err(Failure::StaleId)
+        );
+        assert_eq!(
+            session.perform(list, || false).unwrap()["headers"][0]["subject"],
+            "Project Crane"
+        );
+        session.started = Instant::now() - MAX_SESSION;
+        menu.used(session.started + MAX_SESSION);
+        session.maintain();
+        assert_eq!(menu.status()["state"], "paused");
+        assert!(session.browser.is_some());
+        assert!(menu.test_command("end", None));
+        session.maintain();
+        assert!(session.browser.is_none());
+    }
+
+    #[test]
+    fn only_forget_removes_the_shared_profile() {
+        let home = tempfile::tempdir().unwrap();
+        let mut session = Session::new(Mode::Http);
+        let menu = session.menu.clone().unwrap();
+        let profile = Profile::acquire(home.path()).unwrap();
+        let path = profile.prepare().unwrap().to_owned();
+        session.profile = Some(profile);
+        menu.profile_present(true);
+        assert!(session.perform(Request::Close, || false).is_ok());
+        assert!(path.exists());
+        assert!(menu.test_command("forget", None));
+        session.maintain();
+        assert!(!path.exists());
+        assert_eq!(menu.phase(), Phase::Closed);
+    }
+
     #[test]
     fn rolling_budget_counts_attempts_and_has_a_finite_session_limit() {
         let start = Instant::now();

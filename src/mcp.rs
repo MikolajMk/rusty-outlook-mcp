@@ -62,7 +62,7 @@ fn catalog(mode: Mode) -> Vec<Tool> {
         tool(
             "outlook_close",
             if mode == Mode::Http {
-                "End the shared Outlook session for ALL connected clients. Only call when the owner explicitly requests this. Discard its profile and permissions."
+                "End the shared Outlook session for ALL connected clients. Only call when the owner explicitly requests this. Revoke permissions and close Chrome. The owner’s local sign-in profile is retained."
             } else {
                 "End this session, close only the isolated window and discard its profile and permissions."
             },
@@ -88,7 +88,7 @@ fn catalog(mode: Mode) -> Vec<Tool> {
 impl ServerHandler for Outlook {
     fn get_info(&self) -> ServerConfig {
         let scope = if self.mode == Mode::Http {
-            "All connected clients share one Outlook view, permission scope and session. A new search or list replaces IDs for every client. Never close the shared session unless explicitly asked. "
+            "All connected clients share one Outlook view, permission scope and session. A new search or list replaces IDs for every client. Never close the shared session unless explicitly asked. Only the owner can resume expired access. The saved browser profile grants no access by itself. "
         } else {
             ""
         };

@@ -99,6 +99,7 @@ struct Body {
 pub enum Failure {
     Closed,
     BrowserUnavailable,
+    ProfileUnavailable,
     TabChanged,
     InvalidResponse,
     AccessDenied,
@@ -122,6 +123,7 @@ impl Failure {
     pub fn detail(self) -> &'static str {
         match self {
             Self::Closed => "Use outlook_open to begin a new session.",
+            Self::ProfileUnavailable => "Check the dedicated Outlook profile in the local menu.",
             Self::BrowserUnavailable => "Check that Google Chrome is installed in /Applications.",
             Self::ApprovalRequired => {
                 "The owner must start a session in the local menu or access window."
@@ -159,11 +161,14 @@ type Result<T> = std::result::Result<T, Failure>;
 pub struct Browser {
     chrome: Chrome,
     frame: String,
+    world: Uuid,
     demo: bool,
 }
 impl Browser {
     fn blank(headless: bool, offline: bool) -> io::Result<Self> {
-        let mut chrome = Chrome::open(headless, offline)?;
+        Self::attach(Chrome::open(headless, offline)?)
+    }
+    fn attach(mut chrome: Chrome) -> io::Result<Self> {
         // Read a frame ID only on our empty startup tab, before any navigation.
         let tree = chrome.call("Page.getFrameTree", json!({}))?;
         let frame = tree["frameTree"]["frame"]["id"]
@@ -173,8 +178,22 @@ impl Browser {
         Ok(Self {
             chrome,
             frame,
+            world: Uuid::new_v4(),
             demo: false,
         })
+    }
+
+    pub fn start_saved(profile: &crate::profile::Profile) -> Result<Self> {
+        let chrome = Chrome::saved(profile, false).map_err(|_| Failure::ProfileUnavailable)?;
+        let mut browser = Self::attach(chrome).map_err(|_| Failure::BrowserUnavailable)?;
+        browser.navigate()?;
+        Ok(browser)
+    }
+
+    // A new grant on the same tab cannot reuse any handles or search state
+    // held in the previous grant's isolated JavaScript world.
+    pub fn renew(&mut self) {
+        self.world = Uuid::new_v4();
     }
 
     pub fn start(mode: Mode, headless: bool) -> Result<Self> {
@@ -234,7 +253,7 @@ impl Browser {
             .chrome
             .call(
                 "Page.createIsolatedWorld",
-                json!({"frameId":self.frame,"worldName":"outlook-mcp"}),
+                json!({"frameId":self.frame,"worldName":self.world.to_string()}),
             )
             .map_err(|_| Failure::TabChanged)?;
         let context = world["executionContextId"]
