@@ -246,6 +246,11 @@ impl Chrome {
         let deadline = Instant::now() + COMMAND_TIMEOUT;
         loop {
             let mut reply = frame(&mut self.rx, deadline)?;
+            #[cfg(test)]
+            if reply["method"] == "Fetch.requestPaused" {
+                self.serve_fixture(&reply["params"])?;
+                continue;
+            }
             if reply["id"] != self.id {
                 continue;
             }
@@ -258,6 +263,30 @@ impl Chrome {
 
     pub fn exited(&mut self) -> bool {
         !matches!(self.child.try_wait(), Ok(None))
+    }
+
+    // Test-only interception on a temporary, offline Chrome instance. Never
+    // forward a request. Reserve ID 0 so the waiting Page.navigate keeps its ID.
+    #[cfg(test)]
+    fn serve_fixture(&mut self, event: &Value) -> io::Result<()> {
+        use base64::prelude::*;
+        let url = event["request"]["url"].as_str().unwrap_or_default();
+        let setup = match url {
+            "https://outlook.cloud.microsoft/mail/inbox/" => "go(folders[0],tabs[0])",
+            "https://outlook.cloud.microsoft/mail/sentitems/" => "go(folders[1])",
+            "https://outlook.cloud.microsoft/mail/archive/" => "go(folders[2])",
+            _ => return Err(io::Error::other("Unexpected offline destination")),
+        };
+        let html = format!("{}<script>{setup}</script>", include_str!("demo.html"));
+        let mut command = serde_json::to_vec(&json!({
+            "id":0, "sessionId":self.session, "method":"Fetch.fulfillRequest", "params":{
+                "requestId":event["requestId"], "responseCode":200,
+                "responseHeaders":[{"name":"Content-Type","value":"text/html; charset=utf-8"}],
+                "body":BASE64_STANDARD.encode(html),
+            }
+        }))?;
+        command.push(0);
+        self.tx.write_all(&command)
     }
 }
 

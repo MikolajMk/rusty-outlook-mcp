@@ -1,0 +1,201 @@
+use super::*;
+
+fn app(b: &mut Browser, expression: &str) {
+    let reply = b
+        .chrome
+        .call("Runtime.evaluate", json!({"expression":expression}))
+        .unwrap();
+    assert!(reply.get("exceptionDetails").is_none(), "{reply}");
+}
+
+fn inbox(b: &mut Browser, request: Value) -> Result<Value> {
+    b.evaluate(SIMULATE, json!({"location":{"origin":"https://outlook.cloud.microsoft",
+        "pathname":"/mail/0/inbox/","href":"https://outlook.cloud.microsoft/mail/0/inbox/"},"request":request}))
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn changing_tabs_waits_for_different_mail_even_when_the_old_nodes_were_rebuilt() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        go(folders[0],tabs[0]);
+        tabs[0].textContent='Priorytetowe'; tabs[1].textContent='Inne';
+        tabs[1].onclick=()=>{
+            tabs[0].setAttribute('aria-selected','false');
+            tabs[1].setAttribute('aria-selected','true');
+            render('',new Map(),[0,2]);
+            setTimeout(()=>go(folders[0],tabs[1]),400);
+        };
+    "#,
+    );
+    let status = inbox(&mut b, json!({"action":"navigate","target":"other"})).unwrap();
+    assert_eq!(status["view"]["tab"], "other");
+    assert_eq!(
+        b.headers("list", 1, None).unwrap()["headers"][0]["subject"],
+        "Weekly update"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn remounting_the_previous_query_cannot_confirm_new_results() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        render('Ada');
+        document.querySelector('h2').textContent='All results';
+        const field=document.querySelector('input');
+        field.value='Ada';
+        field.onkeydown=e=>{
+            if(e.key!=='Enter') return;
+            render('Ada');
+            setTimeout(()=>render('Friday'),350);
+        };
+    "#,
+    );
+    let page = b.headers("search", 1, Some("Friday".into())).unwrap();
+    assert_eq!(page["matched_rows"], 1);
+    assert_eq!(page["headers"][0]["subject"], "Weekly update");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_loading_list_and_an_inactive_panel_do_not_leak_headers_or_handles() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        go(folders[0],tabs[0]);
+        const oldPanel=document.createElement('section');
+        oldPanel.id='focused-panel';
+        oldPanel.setAttribute('role','tabpanel');
+        oldPanel.append(list.cloneNode(true));
+        list.before(oldPanel);
+        go(folders[0],tabs[1]);
+        const activePanel=document.createElement('section');
+        activePanel.id='other-panel';
+        activePanel.setAttribute('role','tabpanel');
+        list.before(activePanel);
+        activePanel.append(list);
+        tabs[0].setAttribute('aria-controls',oldPanel.id);
+        tabs[1].setAttribute('aria-controls',activePanel.id);
+    "#,
+    );
+    assert_eq!(b.status().unwrap().rendered_rows, 2);
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(page["headers"][0]["subject"], "Weekly update");
+    let id = page["headers"][0]["id"].as_str().unwrap();
+    app(&mut b, "list.setAttribute('aria-busy','true')");
+    assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
+    app(&mut b, "list.removeAttribute('aria-busy')");
+    assert!(matches!(b.describe(id), Err(Failure::StaleId)));
+    app(&mut b, "tabs[1].setAttribute('aria-controls','missing')");
+    assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn empty_search_and_empty_folder_are_distinct_with_or_without_a_listbox() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        render('not-found');
+        list.firstChild.textContent='Brak wyników';
+        setTimeout(()=>go(folders[0]),400);
+    "#,
+    );
+    let nav = inbox(&mut b, json!({"action":"navigate","target":"inbox"})).unwrap();
+    assert_eq!(nav["rendered_rows"], 4);
+    app(
+        &mut b,
+        r#"
+        document.querySelector('input').onkeydown=()=>{
+            document.querySelector('h2').textContent='Wyniki wyszukiwania';
+            const notice=document.createElement('span');
+            notice.setAttribute('role','status');
+            notice.textContent='Brak wyników';
+            list.after(notice);
+            list.hidden=true;
+            folders[0].addEventListener('click',()=>notice.remove());
+        };
+    "#,
+    );
+    let page = b
+        .reviewed_data(
+            Request::Search {
+                query: "missing".into(),
+                limit: 1,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(page["returned_rows"], 0);
+    assert_eq!(page["view"]["search_active"], true);
+    assert_eq!(
+        b.change_view(Destination::Inbox, || Ok(()))
+            .unwrap()
+            .rendered_rows,
+        4
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn fractions_survive_offsets_and_truncation_is_separate_from_redaction() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        render('',new Map(),[0,1,2]);
+        list.children[0].querySelector('.qq2gS').title='2026-01-01T00:00:00Z';
+        list.children[1].querySelector('.qq2gS').title='2026-01-01T02:00:00.0010002+02:00';
+        list.children[2].querySelector('.qq2gS').title='2026-01-01T00:00:00.0010001Z';
+        list.children[1].querySelector('.TtcXM').textContent='Agenda '.repeat(50);
+    "#,
+    );
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(page["order"], "newest_first");
+    assert_eq!(
+        page["headers"][0]["date_time"],
+        "2026-01-01T00:00:00.0010002Z"
+    );
+    assert_eq!(page["headers"][0]["truncated"], true);
+    assert_eq!(page["truncated"], true);
+    assert_eq!(page["redacted"], false);
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn neither_preselection_nor_a_remounted_old_body_proves_message_identity() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for preselected in [true, false] {
+        app(
+            &mut b,
+            &format!(
+                r#"{{
+            render('');
+            pane.id='ReadingPaneContainerId';
+            pane.innerHTML='<div role="document">Different message</div>';
+            const row=list.firstElementChild;
+            row.setAttribute('aria-selected','{preselected}');
+            row.onclick=()=>{{
+                row.setAttribute('aria-selected','true');
+                pane.replaceChildren(pane.firstChild.cloneNode(true));
+            }};
+        }}"#
+            ),
+        );
+        let page = b.headers("list", 1, None).unwrap();
+        let id = page["headers"][0]["id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            b.data(Request::Read { id, max_chars: 100 }),
+            Err(Failure::ReadingPaneUnconfirmed(
+                PaneIssue::IdentityUnconfirmed
+            ))
+        );
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "outlook-mcp"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 publish = false
 description = "Local MCP server for Outlook Web with an isolated Chrome session"
@@ -22,6 +22,7 @@ tokio = { version = "1", features = ["macros", "net", "rt", "sync", "signal", "t
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
+base64 = "0.23"
 hyper = { version = "1", features = ["client"] }
 rmcp = { version = "3.16", default-features = false, features = ["client"] }
 tokio = { version = "1", features = ["process", "io-util"] }

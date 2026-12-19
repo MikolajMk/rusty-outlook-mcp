@@ -37,6 +37,7 @@ struct Entry: Decodable, Equatable {
         case "list": "List headers"
         case "search": "Search"
         case "navigate": "Change view"
+        case "folders": "List folders"
         case "read": "Read message"
         case "start": "Open session"
         case "close": "End session"

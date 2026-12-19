@@ -1,0 +1,125 @@
+//! Folder names are untrusted metadata. Only a short-lived handle can select
+//! a rendered tree item. Outlook's own folder identifiers never leave Chrome.
+use super::*;
+use crate::policy::FOLDER_PAGE;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Entry {
+    folder_id: Option<String>,
+    path: Vec<String>,
+    selected: bool,
+    collapsed: bool,
+}
+
+impl Entry {
+    fn filter(&mut self) -> Result<bool> {
+        if self.path.is_empty() || self.path.len() > 8 {
+            return Err(Failure::InvalidResponse);
+        }
+        let mut filtered = false;
+        for segment in &mut self.path {
+            if segment.chars().count() > 256 {
+                return Err(Failure::InvalidResponse);
+            }
+            let safe = clean(segment, 120, false);
+            filtered |= safe.redacted || safe.truncated;
+            *segment = safe.value;
+        }
+        // Never ask the owner to distinguish two destinations by a hidden
+        // part of the name. A masked path is informational only.
+        if filtered || self.path.iter().any(|name| name.trim().is_empty()) {
+            self.folder_id = None;
+        }
+        Ok(filtered)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    entries: Vec<Entry>,
+    total: u16,
+    collapsed: u16,
+    unavailable: u16,
+}
+
+impl Browser {
+    pub(super) fn folder_preview(&mut self, id: &str) -> Result<Value> {
+        let raw = self.evaluate(INSPECT, json!({"action":"folder_info","id":id}))?;
+        let mut entry: Entry = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+        entry.filter()?;
+        if entry.folder_id.as_deref() != Some(id) {
+            return Err(Failure::StaleFolder);
+        }
+        Ok(json!({"kind":"navigate","target":"folder","path":entry.path}))
+    }
+
+    fn folder_page(&mut self, offset: u16) -> Result<Value> {
+        let batch = Uuid::new_v4().simple().to_string();
+        let data = self.evaluate(
+            INSPECT,
+            json!({"action":"folders","batch":batch,"offset":offset,"limit":FOLDER_PAGE}),
+        )?;
+        let mut page: Page = serde_json::from_value(data).map_err(|_| Failure::InvalidResponse)?;
+        if page.entries.len() != usize::from(page.total.saturating_sub(offset)).min(FOLDER_PAGE) {
+            return Err(Failure::InvalidResponse);
+        }
+        let mut filtered = false;
+        for (index, entry) in page.entries.iter_mut().enumerate() {
+            if entry
+                .folder_id
+                .as_ref()
+                .is_some_and(|id| id != &format!("{batch}-f{index}"))
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            filtered |= entry.filter()?;
+        }
+        let end = usize::from(offset) + page.entries.len();
+        let next = (end < usize::from(page.total)).then_some(end);
+        Ok(
+            json!({"folders":page.entries,"rendered_folders":page.total,"collapsed":page.collapsed,
+            "unavailable":page.unavailable,"next_offset":next,"scope":"rendered_tree_only",
+            "filtered":filtered,"untrusted_content":true}),
+        )
+    }
+
+    pub fn folder_operation(
+        &mut self,
+        request: &Request,
+        active: impl Fn() -> Result<()>,
+    ) -> Result<(Value, Status)> {
+        self.with_rendering(|b| {
+            active()?;
+            match request {
+                Request::Folders { offset } => {
+                    let page = b.folder_page(*offset)?;
+                    let status = b.status()?;
+                    if status.state != State::MailList {
+                        return Err(Failure::TabChanged);
+                    }
+                    Ok((page, status))
+                }
+                Request::Folder { id } => {
+                    // Check the filtered path in Full Read too, then check the
+                    // same node, path and private key again at click time.
+                    b.folder_preview(id)?;
+                    active()?;
+                    let raw = b.evaluate(INSPECT, json!({"action":"open_folder", "id":id}))?;
+                    let status: Status =
+                        serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+                    if status.state != State::MailList
+                        || !status
+                            .view
+                            .is_some_and(|v| !v.search_active && v.folder == Folder::Custom)
+                    {
+                        return Err(Failure::NavigationUnconfirmed);
+                    }
+                    Ok((json!(status), status))
+                }
+                _ => Err(Failure::AccessDenied),
+            }
+        })
+    }
+}

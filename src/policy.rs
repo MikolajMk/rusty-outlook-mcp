@@ -25,7 +25,10 @@ impl Mode {
     pub fn allows(self, request: &Request) -> bool {
         request.access() <= self.ceiling()
             && !(self == Self::Headers && matches!(request, Request::Search { .. }))
-            && (!matches!(request, Request::Navigate { .. }) || self.can_navigate())
+            && (!matches!(
+                request,
+                Request::Navigate { .. } | Request::Folders { .. } | Request::Folder { .. }
+            ) || self.can_navigate())
     }
 
     pub fn can_navigate(self) -> bool {
@@ -40,7 +43,13 @@ impl Mode {
         let reply = match args.as_object_mut()?.remove("chat_reply") {
             Some(value)
                 if self.menu_controlled()
-                    && matches!(name, "outlook_read" | "outlook_search" | "outlook_navigate") =>
+                    && matches!(
+                        name,
+                        "outlook_read"
+                            | "outlook_search"
+                            | "outlook_navigate"
+                            | "outlook_list_folders"
+                    ) =>
             {
                 let reply: ChatReply = serde_json::from_value(value).ok()?;
                 if !valid_token(&reply.id) {
@@ -99,6 +108,8 @@ struct NavigateArgs {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
     Navigate { target: Destination },
+    Folders { offset: u16 },
+    Folder { id: String },
     Open,
     Status,
     Close,
@@ -141,6 +152,17 @@ fn valid_token(token: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+pub const FOLDER_PAGE: usize = 40;
+
+fn valid_folder_id(id: &str) -> bool {
+    id.split_once("-f").is_some_and(|(batch, index)| {
+        valid_token(batch)
+            && index
+                .parse::<usize>()
+                .is_ok_and(|i| i < FOLDER_PAGE && i.to_string() == index)
+    })
+}
+
 pub fn valid_id(id: &str) -> bool {
     let Some((batch, index)) = id.split_once('-') else {
         return false;
@@ -152,7 +174,10 @@ impl Request {
     pub fn access(&self) -> Access {
         match self {
             Self::List { .. } | Self::Search { .. } => Access::Headers,
-            Self::Read { .. } | Self::Navigate { .. } => Access::Read,
+            Self::Read { .. }
+            | Self::Navigate { .. }
+            | Self::Folder { .. }
+            | Self::Folders { .. } => Access::Read,
             _ => Access::Status,
         }
     }
@@ -163,6 +188,22 @@ impl Request {
             "outlook_open" if empty => Some(Self::Open),
             "outlook_close" if empty => Some(Self::Close),
             "outlook_status" if empty => Some(Self::Status),
+            "outlook_list_folders" => {
+                let offset = if empty {
+                    0
+                } else {
+                    if args.as_object()?.len() != 1 {
+                        return None;
+                    }
+                    u16::try_from(args.get("offset")?.as_u64()?).ok()?
+                };
+                Some(Self::Folders { offset })
+            }
+            "outlook_navigate" if args.get("target")?.as_str()? == "folder" => {
+                let id = args.get("folder_id")?.as_str()?;
+                (args.as_object()?.len() == 2 && valid_folder_id(id))
+                    .then(|| Self::Folder { id: id.to_owned() })
+            }
             "outlook_navigate" => {
                 let NavigateArgs { target } = serde_json::from_value(args).ok()?;
                 Some(Self::Navigate { target })
@@ -233,6 +274,54 @@ mod tests {
             json!({"target":"inbox", "url":"https://example.org/"}),
         ] {
             assert!(Mode::Http.parse_call("outlook_navigate", args).is_none());
+        }
+    }
+
+    #[test]
+    fn folder_ids_are_separate_from_message_ids_and_destinations_are_typed() {
+        let id = format!("{}-f39", "d".repeat(32));
+        assert!(!valid_id(&id));
+        let folder = json!({"target":"folder","folder_id":id});
+        for mode in [
+            Mode::Demo,
+            Mode::Http,
+            Mode::Menu,
+            Mode::Headers,
+            Mode::Ask,
+            Mode::Status,
+        ] {
+            let allowed = matches!(mode, Mode::Demo | Mode::Http | Mode::Menu);
+            assert_eq!(
+                mode.parse_call("outlook_list_folders", json!({"offset":40}))
+                    .is_some(),
+                allowed
+            );
+            assert_eq!(
+                mode.parse_call("outlook_navigate", folder.clone())
+                    .is_some(),
+                allowed
+            );
+        }
+        for args in [
+            json!({"target":"folder"}),
+            json!({"target":"folder","folder_id":"custom/path"}),
+            json!({"target":"inbox","folder_id":id}),
+            json!({"target":"folder","folder_id":id,"url":"https://invalid.example/"}),
+            json!({"target":"folder","folder_id":format!("{}-f40","d".repeat(32))}),
+        ] {
+            assert!(Mode::Http.parse_call("outlook_navigate", args).is_none());
+        }
+        for args in [
+            json!({"offset":-1}),
+            json!({"offset":65536}),
+            json!({"offset":0,"path":"x"}),
+            json!({"offset":null}),
+        ] {
+            assert!(
+                Mode::Http
+                    .parse_call("outlook_list_folders", args)
+                    .is_none()
+            );
         }
     }
 

@@ -3,6 +3,7 @@
 use crate::pipe::{Chrome, Window};
 use crate::policy::{Access, Destination, Mode, Request, valid_id};
 use crate::privacy::clean;
+mod folders;
 mod review;
 pub(crate) use review::Review;
 use serde::{Deserialize, Serialize};
@@ -44,6 +45,7 @@ enum Folder {
     Inbox,
     Sent,
     Archive,
+    Custom,
     Unknown,
 }
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -120,12 +122,16 @@ pub(crate) struct Header {
     subject: Option<String>,
     date: Option<String>,
     date_time: Option<String>,
+    #[serde(skip_deserializing)]
+    truncated: bool,
 }
 impl Header {
     fn filter(&mut self) -> Result<bool> {
         static DATE_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?$")
-                .expect("fixed timestamp pattern")
+            regex::Regex::new(
+                r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z?$",
+            )
+            .expect("fixed timestamp pattern")
         });
         if self
             .date_time
@@ -145,7 +151,8 @@ impl Header {
                     return Err(Failure::InvalidResponse);
                 }
                 let safe = clean(raw, cap, false);
-                changed |= safe.redacted || safe.truncated;
+                changed |= safe.redacted;
+                self.truncated |= safe.truncated;
                 *raw = safe.value;
             }
         }
@@ -171,6 +178,7 @@ pub enum PaneIssue {
     MissingBody,
     MultipleBodies,
     BindingMismatch,
+    IdentityUnconfirmed,
     StaleBody,
     Busy,
     EmptyBody,
@@ -197,6 +205,7 @@ pub enum Failure {
     OutsideMail,
     MailNotReady,
     StaleId,
+    StaleFolder,
     SearchUnavailable,
     SearchUnconfirmed,
     NavigationUnconfirmed,
@@ -223,9 +232,13 @@ impl Failure {
             }
             Self::AccessDenied => "This session does not allow that operation.",
             Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
-            Self::OutsideOutlook | Self::OutsideMail | Self::MailNotReady => {
+            Self::MailNotReady => {
+                "Wait for the current Outlook view to finish loading and check outlook_status."
+            }
+            Self::OutsideOutlook | Self::OutsideMail => {
                 "Check outlook_status and the Outlook MCP menu. Only the owner can complete sign-in."
             }
+            Self::StaleFolder => "List folders again and check the exact path before navigating.",
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
             Self::SearchUnconfirmed => {
                 "Search not verified. Check outlook_status before listing headers. The shared view may have changed."
@@ -514,6 +527,10 @@ impl Browser {
     pub fn chat_preview(&mut self, request: &Request) -> Result<Value> {
         match request {
             Request::Navigate { target } => Ok(json!({"kind":"navigate", "target":target})),
+            Request::Folders { offset } => Ok(
+                json!({"kind":"list_folders","offset":offset,"limit":crate::policy::FOLDER_PAGE}),
+            ),
+            Request::Folder { id } => self.folder_preview(id),
             Request::Search { query, limit } => Ok(json!({
                 "kind":"search", "query":query, "limit":limit
             })),
@@ -653,6 +670,7 @@ impl Browser {
             json!({"headers":page.headers,"more_rendered":page.more_rendered,
             "view":page.view, "rendered_rows":page.rendered_rows, "matched_rows":page.matched_rows,
             "returned_rows":page.headers.len(), "order":page.order,
+            "truncated":page.headers.iter().any(|header| header.truncated),
             "untrusted_content":true,"redacted":redacted}),
         )
     }

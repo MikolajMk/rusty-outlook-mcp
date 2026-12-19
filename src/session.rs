@@ -342,6 +342,9 @@ impl Session {
             browser
                 .change_view(target, active)
                 .map(|status| (json!(status), status))
+        } else if matches!(req, Request::Folder { .. } | Request::Folders { .. }) {
+            active()?;
+            browser.folder_operation(&req, active)
         } else {
             browser.reviewed_with_status(req, |decision| {
                 active()?;

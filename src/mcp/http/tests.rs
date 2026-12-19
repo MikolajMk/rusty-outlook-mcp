@@ -86,7 +86,7 @@ impl Client {
         let req = self.request(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         assert_eq!(self.send(req).await.0, 202);
         let tools = self.rpc("tools/list", json!({})).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 7);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
     }
 }
 async fn start(queue: Queue) -> (Client, tokio::task::JoinHandle<io::Result<()>>) {
@@ -268,7 +268,9 @@ async fn restricted_chat_only_releases_the_approved_operation_once() {
         for tool in tools {
             let asks = matches!(
                 tool["name"].as_str(),
-                Some("outlook_read" | "outlook_search" | "outlook_navigate")
+                Some(
+                    "outlook_read" | "outlook_search" | "outlook_navigate" | "outlook_list_folders"
+                )
             );
             assert_eq!(
                 tool["inputSchema"]["properties"]["chat_reply"].is_object(),
@@ -421,4 +423,92 @@ async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
     })
     .await
     .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "offline Chrome"]
+async fn folder_paths_are_private_and_confirmation_is_bound_to_the_exact_folder() {
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let (_worker, queue, menu) = Worker::offline_shared(profile);
+        let (client, server) = start(queue).await;
+        client.init().await;
+        let folders = "outlook_list_folders";
+        let nav = "outlook_navigate";
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert_eq!(
+            client.tool(folders, json!({})).await["code"],
+            "access_denied"
+        );
+        assert!(menu.test_command("select", Some(Policy::Restricted)));
+        let ask = client.tool(folders, json!({})).await;
+        assert!(!ask.to_string().contains("Project North"));
+        let page = client
+            .tool(folders, answer(json!({}), &ask, "allow_once"))
+            .await;
+        let north = json!({"target":"folder","folder_id":page["folders"][1]["folder_id"]});
+        let south = json!({"target":"folder","folder_id":page["folders"][3]["folder_id"]});
+        let ask = client.tool(nav, north.clone()).await;
+        assert_eq!(ask["review"]["path"], json!(["Project North", "Alerts"]));
+        assert_eq!(
+            client
+                .tool(nav, answer(south.clone(), &ask, "allow_once"))
+                .await["code"],
+            "invalid_confirmation"
+        );
+        let ask = client.tool(nav, north.clone()).await;
+        let revoked = answer(north.clone(), &ask, "allow_once");
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert!(menu.test_command("select", Some(Policy::Restricted)));
+        assert_eq!(
+            client.tool(nav, revoked).await["code"],
+            "invalid_confirmation"
+        );
+        let ask = client.tool(nav, north.clone()).await;
+        let approved = answer(north.clone(), &ask, "allow_once");
+        let response = client.tool(nav, approved.clone()).await;
+        assert_eq!(response["view"]["folder"], "custom");
+        assert_eq!(
+            client.tool(nav, approved).await["code"],
+            "invalid_confirmation"
+        );
+        let status = client.tool("outlook_status", json!({})).await;
+        assert!(!status.to_string().contains("North"));
+        let page = client.tool("outlook_list_visible", json!({})).await;
+        assert_eq!(page["headers"][0]["subject"], "Northern pipeline");
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let page = client.tool(folders, json!({})).await;
+        let south = json!({"target":"folder","folder_id":page["folders"][3]["folder_id"]});
+        assert_eq!(
+            client.tool(nav, south.clone()).await["view"]["folder"],
+            "custom"
+        );
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert_eq!(client.tool(nav, south).await["code"], "access_denied");
+        server.abort();
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn idle_loopback_connections_release_their_slot_before_the_header_deadline() {
+    let (_worker, queue) = Worker::spawn(Mode::Demo).unwrap();
+    let (client, server) = start(queue).await;
+    let idle = TcpStream::connect((Ipv4Addr::LOCALHOST, client.port))
+        .await
+        .unwrap();
+    client.init().await;
+    let mut buffer = [0];
+    let read = timeout(Duration::from_secs(3), idle.peek(&mut buffer))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read, 0);
+    assert_eq!(
+        client.tool("outlook_status", json!({})).await["state"],
+        "closed"
+    );
+    server.abort();
 }

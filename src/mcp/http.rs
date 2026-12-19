@@ -27,6 +27,9 @@ use tokio::{net::TcpListener, task::JoinSet, time::timeout};
 
 const PORT: u16 = 40617;
 const MAX_CONNECTIONS: usize = 32;
+// The service is loopback-only. Do not spend the full header deadline on a
+// speculative socket that has not sent even the start of an HTTP request.
+const FIRST_BYTE: Duration = Duration::from_millis(750);
 const MAX_LIFETIME: Duration = Duration::from_secs(110);
 type Reply = Response<BoxBody<Bytes, Infallible>>;
 type Service = StreamableHttpService<Outlook, NeverSessionManager>;
@@ -184,6 +187,9 @@ async fn listen(socket: TcpListener, token: Token, worker: Queue) -> io::Result<
                 if !peer.ip().is_loopback(){continue}
                 let endpoint=endpoint.clone();
                 tasks.spawn(async move{
+                    if !matches!(timeout(FIRST_BYTE, stream.peek(&mut [0])).await, Ok(Ok(1))) {
+                        return;
+                    }
                     let handler=service_fn(move|request|{
                         let endpoint=endpoint.clone();
                         async move{

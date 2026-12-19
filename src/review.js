@@ -20,6 +20,7 @@ function render(payload) {
       node(card, 'b', label);
       node(card, 'pre', value ?? '—');
     }
+    if (h.truncated) node(card, 'b', 'Truncated header');
   };
   const describe = (title, info, allow) => {
     get('title').textContent = title;

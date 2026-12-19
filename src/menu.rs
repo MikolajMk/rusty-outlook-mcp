@@ -57,18 +57,20 @@ pub enum Policy {
 }
 impl Policy {
     pub fn allows(self, request: &Request) -> bool {
-        self != Self::Headers
-            || !matches!(
-                request,
-                Request::Read { .. } | Request::Search { .. } | Request::Navigate { .. }
-            )
+        self != Self::Headers || !Self::needs_consent(request)
     }
     pub fn asks(self, request: &Request) -> bool {
-        self == Self::Restricted
-            && matches!(
-                request,
-                Request::Search { .. } | Request::Read { .. } | Request::Navigate { .. }
-            )
+        self == Self::Restricted && Self::needs_consent(request)
+    }
+    fn needs_consent(request: &Request) -> bool {
+        matches!(
+            request,
+            Request::Search { .. }
+                | Request::Read { .. }
+                | Request::Navigate { .. }
+                | Request::Folders { .. }
+                | Request::Folder { .. }
+        )
     }
 }
 
@@ -458,7 +460,8 @@ impl Controller {
         let op = match request {
             Request::List { .. } => "list",
             Request::Search { .. } => "search",
-            Request::Navigate { .. } => "navigate",
+            Request::Navigate { .. } | Request::Folder { .. } => "navigate",
+            Request::Folders { .. } => "folders",
             Request::Read { .. } => "read",
             _ => return,
         };

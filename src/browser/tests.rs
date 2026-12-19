@@ -1,4 +1,7 @@
 use super::*;
+mod consistency;
+mod folders;
+mod routed;
 const SIMULATE: &str = concat!(
     "function(args) { const location = args.location; return (",
     include_str!("../check.js"),
@@ -540,6 +543,14 @@ fn shared_login_hides_the_dedicated_window_and_resumes_headless() {
         let inbox = b.change_view(Destination::Inbox, || Ok(())).unwrap();
         assert_eq!(inbox.rendered_rows, 4);
         assert!(inbox.view.unwrap().matches(Destination::Inbox));
+        let (page, _) = b
+            .folder_operation(&Request::Folders { offset: 0 }, || Ok(()))
+            .unwrap();
+        let id = page["folders"][1]["folder_id"].as_str().unwrap().to_owned();
+        let (_, status) = b
+            .folder_operation(&Request::Folder { id }, || Ok(()))
+            .unwrap();
+        assert_eq!(status.view.unwrap().folder, Folder::Custom);
         if !saved {
             assert_eq!(
                 b.evaluate("function(){return document.hidden}", Value::Null)
