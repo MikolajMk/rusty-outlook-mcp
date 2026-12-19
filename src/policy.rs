@@ -39,29 +39,9 @@ impl Mode {
         matches!(self, Self::Menu | Self::Http)
     }
 
-    pub fn parse_call(self, name: &str, mut args: Value) -> Option<(Request, Option<ChatReply>)> {
-        let reply = match args.as_object_mut()?.remove("chat_reply") {
-            Some(value)
-                if self.menu_controlled()
-                    && matches!(
-                        name,
-                        "outlook_read"
-                            | "outlook_search"
-                            | "outlook_navigate"
-                            | "outlook_list_folders"
-                    ) =>
-            {
-                let reply: ChatReply = serde_json::from_value(value).ok()?;
-                if !valid_token(&reply.id) {
-                    return None;
-                }
-                Some(reply)
-            }
-            Some(_) => return None,
-            None => None,
-        };
+    pub fn parse_call(self, name: &str, args: Value) -> Option<Request> {
         let request = Request::parse(name, args)?;
-        self.allows(&request).then_some((request, reply))
+        self.allows(&request).then_some(request)
     }
 
     pub fn ceiling(self) -> Access {
@@ -71,22 +51,6 @@ impl Mode {
             Self::Demo | Self::Ask | Self::Menu | Self::Http => Access::Read,
         }
     }
-}
-
-// Only the client sees the conversation. Its decision is an assertion by
-// that trusted client, never proof of a human click or a broader grant.
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ChatReply {
-    pub id: String,
-    pub decision: ChatDecision,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ChatDecision {
-    AllowOnce,
-    Deny,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -255,15 +219,10 @@ mod tests {
                     mode.parse_call("outlook_navigate", args.clone()).is_some(),
                     matches!(mode, Mode::Menu | Mode::Http | Mode::Demo)
                 );
-                let reply = json!({"id":"b".repeat(32),"decision":"allow_once"});
-                assert_eq!(
-                    mode.parse_call(
-                        "outlook_navigate",
-                        json!({"target":target,"chat_reply":reply})
-                    )
-                    .is_some(),
-                    mode.menu_controlled()
-                );
+                let legacy = json!({
+                    "target":target, "chat_reply":{"id":"b".repeat(32),"decision":"allow_once"}
+                });
+                assert!(mode.parse_call("outlook_navigate", legacy).is_none());
             }
         }
         for args in [
@@ -326,48 +285,30 @@ mod tests {
     }
 
     #[test]
-    fn chat_replies_are_strict_and_only_available_on_menu_operations() {
+    fn legacy_replies_cannot_authorize_operations() {
         let reply = json!({"id":"b".repeat(32),"decision":"allow_once"});
-        for mode in [Mode::Menu, Mode::Http] {
-            assert!(
-                mode.parse_call(
+        for mode in [
+            Mode::Menu,
+            Mode::Http,
+            Mode::Demo,
+            Mode::Ask,
+            Mode::Headers,
+            Mode::Status,
+        ] {
+            for (name, args) in [
+                (
                     "outlook_search",
-                    json!({"query":"fixture","chat_reply":reply})
-                )
-                .is_some()
-            );
-            for name in [
-                "outlook_list_visible",
-                "outlook_close",
-                "outlook_open",
-                "outlook_status",
+                    json!({"query":"fixture","chat_reply":reply}),
+                ),
+                ("outlook_list_folders", json!({"chat_reply":reply})),
+                (
+                    "outlook_read",
+                    json!({"id":format!("{}-0","a".repeat(32)),"chat_reply":reply}),
+                ),
+                ("outlook_open", json!({"chat_reply":reply})),
             ] {
-                assert!(mode.parse_call(name, json!({"chat_reply":reply})).is_none());
+                assert!(mode.parse_call(name, args).is_none());
             }
-            for bad in [
-                Value::Null,
-                json!(true),
-                json!({"id":"short","decision":"allow_once"}),
-                json!({"id":"b".repeat(32),"decision":"always"}),
-                json!({"id":"b".repeat(32),"decision":"allow_once","policy":"full"}),
-            ] {
-                assert!(
-                    mode.parse_call(
-                        "outlook_search",
-                        json!({"query":"fixture","chat_reply":bad})
-                    )
-                    .is_none()
-                );
-            }
-        }
-        for mode in [Mode::Demo, Mode::Ask, Mode::Headers, Mode::Status] {
-            assert!(
-                mode.parse_call(
-                    "outlook_search",
-                    json!({"query":"fixture","chat_reply":reply})
-                )
-                .is_none()
-            );
         }
     }
 

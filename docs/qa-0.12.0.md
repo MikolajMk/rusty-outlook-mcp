@@ -1,5 +1,7 @@
 # Outlook MCP 0.12.0 regression report
 
+This report describes version 0.12.0. See the [current permissions](../README.md#sign-in-and-permissions) for newer releases.
+
 Baseline 0.11.0 at `1f26b84`. The reproductions use fictional mail in isolated Chrome processes, including local HTTP clients sharing a worker. The routed fixture intercepts document loads while networking and DNS are disabled. The tests exercise real document replacement, the production origin checks, and policy changes. They cannot establish which DOM or search scope a particular Microsoft tenant uses.
 
 ## Root causes and fixes

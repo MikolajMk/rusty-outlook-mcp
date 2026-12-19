@@ -1,5 +1,6 @@
 use super::*;
 mod consistency;
+mod conversations;
 mod folders;
 mod routed;
 const SIMULATE: &str = concat!(
@@ -487,7 +488,7 @@ fn shared_login_hides_the_dedicated_window_and_resumes_headless() {
     let menu = crate::menu::Controller::shared();
     for saved in [false, true] {
         menu.profile_present(profile.exists().unwrap());
-        assert!(menu.test_command("start", Some(crate::menu::Policy::Restricted)));
+        assert!(menu.test_command("start", Some(crate::menu::Policy::Headers)));
         let window = menu.starting_window().unwrap();
         assert_eq!(window == Window::Headless, saved);
         if !saved && !gui {

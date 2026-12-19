@@ -45,14 +45,14 @@ struct Page {
 }
 
 impl Browser {
-    pub(super) fn folder_preview(&mut self, id: &str) -> Result<Value> {
+    fn verify_folder(&mut self, id: &str) -> Result<()> {
         let raw = self.evaluate(INSPECT, json!({"action":"folder_info","id":id}))?;
         let mut entry: Entry = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
         entry.filter()?;
         if entry.folder_id.as_deref() != Some(id) {
             return Err(Failure::StaleFolder);
         }
-        Ok(json!({"kind":"navigate","target":"folder","path":entry.path}))
+        Ok(())
     }
 
     fn folder_page(&mut self, offset: u16) -> Result<Value> {
@@ -102,9 +102,9 @@ impl Browser {
                     Ok((page, status))
                 }
                 Request::Folder { id } => {
-                    // Check the filtered path in Full Read too, then check the
+                    // Check the filtered path, then check the
                     // same node, path and private key again at click time.
-                    b.folder_preview(id)?;
+                    b.verify_folder(id)?;
                     active()?;
                     let raw = b.evaluate(INSPECT, json!({"action":"open_folder", "id":id}))?;
                     let status: Status =

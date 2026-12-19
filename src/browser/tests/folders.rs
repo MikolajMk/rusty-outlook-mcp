@@ -36,14 +36,13 @@ fn rules_deliver_outside_both_inbox_tabs_and_paths_disambiguate_duplicate_names(
     );
     let north = folder(&page["folders"][1]["folder_id"]);
     let south = folder(&page["folders"][3]["folder_id"]);
-    assert_eq!(
-        b.chat_preview(&south).unwrap()["path"],
-        json!(["Project South", "Alerts"])
-    );
     let (_, status) = b.folder_operation(&south, || Ok(())).unwrap();
     assert_eq!(status.view.unwrap().folder, Folder::Custom);
     assert!(!json!(status).to_string().contains("South"));
-    assert_eq!(b.chat_preview(&north), Err(Failure::StaleFolder));
+    assert_eq!(
+        b.folder_operation(&north, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
     let result = b.headers("list", 10, None).unwrap();
     assert_eq!(result["returned_rows"], 1);
     assert_eq!(result["headers"][0]["subject"], "Southern pipeline");
@@ -95,13 +94,19 @@ fn large_trees_page_safely_and_expired_or_renamed_destinations_cannot_be_clicked
     assert!(!first.to_string().contains("opaque-"));
     let old = folder(&first["folders"][0]["folder_id"]);
     assert_eq!(list(&mut b, 40)["next_offset"], 80);
-    assert_eq!(b.chat_preview(&old), Err(Failure::StaleFolder));
+    assert_eq!(
+        b.folder_operation(&old, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
     let last = list(&mut b, 80);
     assert_eq!(last["next_offset"], Value::Null);
     assert_eq!(last["folders"][27]["path"], json!(["Folder 104"]));
     let request = folder(&last["folders"][27]["folder_id"]);
     b.evaluate("function(){document.querySelector('[data-folderid=opaque-104]').textContent='New destination';return true;}",Value::Null).unwrap();
-    assert_eq!(b.chat_preview(&request), Err(Failure::StaleFolder));
+    assert_eq!(
+        b.folder_operation(&request, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
     let fresh = folder(&list(&mut b, 80)["folders"][27]["folder_id"]);
     b.evaluate("function(){for(const h of globalThis.outlookFolders.values()) h.created-=121000;return true;}",Value::Null).unwrap();
     assert_eq!(

@@ -16,19 +16,20 @@ struct MenuTests {
          {"operation":"list","time":90,"outcome":"ok"}]}
         """#.utf8)
         let session = try decoder.decode(Snapshot.self, from: data)
+        precondition(session.policy == .headers) // Legacy policy never grants body access.
         precondition(session.isShared && session.clientLabel == "Shared HTTP")
         precondition(session.status == "Signed in" && session.signedIn && session.canSignOut)
         precondition(session.history.first?.result == "Denied")
-        precondition(Policy.allCases == [.headers, .restricted, .full])
-        precondition(Policy.allCases.map(\.title) == ["Headers Only", "Restricted", "Full Read"])
-        precondition(model.choice == .restricted)
+        precondition(Policy.allCases == [.headers, .full])
+        precondition(Policy.allCases.map(\.title) == ["Headers", "Full Access"])
+        precondition(model.policy == .headers)
         model.choose(.full)
-        precondition(model.choice == .restricted)
+        precondition(model.policy == .headers)
         model.choose(.headers)
-        precondition(model.choice == .headers)
+        precondition(model.policy == .headers)
         model.page = .permissions
         model.follow(42)
-        precondition(model.choice == .restricted && model.page == .dashboard)
+        precondition(model.policy == .headers && model.page == .dashboard)
         for policy in Policy.allCases {
             precondition(NSImage(systemSymbolName: policy.symbol, accessibilityDescription: nil) != nil)
         }
@@ -81,6 +82,10 @@ struct MenuTests {
         let closed = try changing(["phase": "closed", "state": NSNull(), "history": []])
         let requested = try changing(["phase": "requested", "state": NSNull()])
         let full = try changing(["policy": "full"])
+        model.peers = [full]
+        precondition(model.policy == .full)
+        model.peers = [closed]
+        precondition(model.policy == .headers)
         let saved = try changing(["phase": "closed", "state": NSNull(), "saved_profile": true])
         let signIn = try changing(["state": "sign_in"])
         let reconnecting = try changing(["background": true, "state": NSNull(), "can_show": false])

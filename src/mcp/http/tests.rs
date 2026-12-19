@@ -191,7 +191,7 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
         );
         for status in [first, second] {
             assert_eq!(status["menu"]["shared"], true);
-            assert_eq!(status["menu"]["policy"], "restricted");
+            assert_eq!(status["menu"]["policy"], "headers");
         }
         let page = a.tool("outlook_list_visible", json!({"limit":1})).await;
         assert_eq!(page["headers"][0]["subject"], "Project Crane");
@@ -210,11 +210,23 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
                 .unwrap()
                 .contains("Friday")
         );
+        let thread = a
+            .tool("outlook_search", json!({"query":"Jules Fixture"}))
+            .await;
+        let choices = b
+            .tool("outlook_read", json!({"id":thread["headers"][0]["id"]}))
+            .await;
+        assert_eq!(choices["code"], "message_selection_required");
+        assert!(!choices.to_string().contains("draft"));
         menu.test_idle();
+        let reply = a
+            .tool("outlook_read", json!({"id":choices["headers"][0]["id"]}))
+            .await;
+        assert_eq!(reply["code"], "access_denied");
         for client in [a, b] {
             assert_eq!(
                 client.tool("outlook_status", json!({})).await["menu"]["policy"],
-                "restricted"
+                "headers"
             );
             assert!(
                 client
@@ -245,18 +257,9 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
     .unwrap()
 }
 
-fn answer(mut args: Value, question: &Value, decision: &str) -> Value {
-    assert_eq!(question["code"], "chat_confirmation_required");
-    assert_eq!(question["untrusted_content"], true);
-    assert_eq!(question["confirmation_id"].as_str().unwrap().len(), 32);
-    assert!(question.get("message").is_none());
-    args["chat_reply"] = json!({"id":question["confirmation_id"],"decision":decision});
-    args
-}
-
 #[tokio::test]
 #[ignore = "offline Chrome"]
-async fn restricted_chat_only_releases_the_approved_operation_once() {
+async fn neither_client_parameters_nor_old_chat_replies_can_upgrade_headers() {
     timeout(Duration::from_secs(30), async {
         let home = tempfile::tempdir().unwrap();
         let profile = crate::profile::Profile::acquire(home.path()).unwrap();
@@ -266,94 +269,41 @@ async fn restricted_chat_only_releases_the_approved_operation_once() {
         let catalog = client.rpc("tools/list", json!({})).await;
         let tools = catalog["result"]["tools"].as_array().unwrap();
         for tool in tools {
-            let asks = matches!(
-                tool["name"].as_str(),
-                Some(
-                    "outlook_read" | "outlook_search" | "outlook_navigate" | "outlook_list_folders"
-                )
+            assert!(
+                tool["inputSchema"]["properties"]
+                    .get("chat_reply")
+                    .is_none()
+            );
+        }
+        let page = client
+            .tool("outlook_list_visible", json!({"limit":1}))
+            .await;
+        let id = &page["headers"][0]["id"];
+        for (name, args) in [
+            ("outlook_search", json!({"query":"Friday"})),
+            ("outlook_read", json!({"id":id})),
+            ("outlook_navigate", json!({"target":"inbox"})),
+            ("outlook_list_folders", json!({})),
+        ] {
+            assert_eq!(client.tool(name, args).await["code"], "access_denied");
+        }
+        let invalid = json!({
+            "name":"outlook_read",
+            "arguments":{"id":id,"chat_reply":{"id":"a".repeat(32),"decision":"allow_once"}}
+        });
+        for policy in [Policy::Headers, Policy::Full] {
+            if policy == Policy::Full {
+                assert!(menu.test_command("select", Some(policy)));
+            }
+            assert_eq!(
+                client.rpc("tools/call", invalid.clone()).await["error"]["code"],
+                -32602
             );
             assert_eq!(
-                tool["inputSchema"]["properties"]["chat_reply"].is_object(),
-                asks
+                client.tool("outlook_status", json!({})).await["menu"]["policy"],
+                json!(policy)
             );
         }
-        let query = json!({"query":"Friday","limit":2});
-        let search = client.tool("outlook_search", query.clone()).await;
-        assert_eq!(search["review"]["query"], "Friday");
-        assert!(search.get("headers").is_none());
-        let status = client.tool("outlook_status", json!({})).await;
-        assert_eq!(status["rendered_rows"], 4, "no search before consent");
-        assert!(!status.to_string().contains("Friday"));
-        let approved = answer(query.clone(), &search, "allow_once");
-        let results = client.tool("outlook_search", approved.clone()).await;
-        assert_eq!(results["headers"][0]["subject"], "Weekly update");
-        assert_eq!(
-            client.tool("outlook_search", approved).await["code"],
-            "invalid_confirmation"
-        );
-        let read = json!({"id":results["headers"][0]["id"],"max_chars":100});
-        let question = client.tool("outlook_read", read.clone()).await;
-        assert_eq!(question["review"]["header"]["sender"], "Sam Example");
-        assert_eq!(question["review"]["header"]["subject"], "Weekly update");
-        assert_eq!(question["review"]["max_chars"], 100);
-        assert!(!question.to_string().contains("Bring your notes"));
-        let ok = answer(read.clone(), &question, "allow_once");
-        let mut modified = ok.clone();
-        modified["max_chars"] = json!(101);
-        assert_eq!(
-            client.tool("outlook_read", modified).await["code"],
-            "invalid_confirmation"
-        );
-        assert_eq!(
-            client.tool("outlook_read", ok).await["code"],
-            "invalid_confirmation"
-        );
-        let question = client.tool("outlook_read", read.clone()).await;
-        let denied = answer(read.clone(), &question, "deny");
-        assert_eq!(
-            client.tool("outlook_read", denied).await["code"],
-            "review_denied"
-        );
-        assert_eq!(
-            client
-                .tool(
-                    "outlook_read",
-                    answer(read.clone(), &question, "allow_once")
-                )
-                .await["code"],
-            "invalid_confirmation"
-        );
-        // Exercise the old 30-second cooldown, six-per-minute rate limit
-        // and 30-request budget, without advancing any clock.
-        let mut latest = Value::Null;
-        for _ in 0..36 {
-            latest = client
-                .tool("outlook_list_visible", json!({"limit":1}))
-                .await;
-            assert_eq!(latest["headers"][0]["sender"], "Sam Example");
-        }
-        let read = json!({"id":latest["headers"][0]["id"]});
-        let question = client.tool("outlook_read", read.clone()).await;
-        let ok = answer(read.clone(), &question, "allow_once");
-        let body = client.tool("outlook_read", ok.clone()).await;
-        assert!(
-            body["message"]["text"]
-                .as_str()
-                .unwrap()
-                .contains("Bring your notes")
-        );
-        assert_eq!(
-            client.tool("outlook_read", ok).await["code"],
-            "invalid_confirmation"
-        );
-        let question = client.tool("outlook_search", query.clone()).await;
-        assert!(menu.test_command("select", Some(Policy::Full)));
-        assert_eq!(
-            client
-                .tool("outlook_search", answer(query, &question, "allow_once"))
-                .await["code"],
-            "invalid_confirmation"
-        );
         server.abort();
     })
     .await
@@ -362,7 +312,7 @@ async fn restricted_chat_only_releases_the_approved_operation_once() {
 
 #[tokio::test]
 #[ignore = "offline Chrome"]
-async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
+async fn navigation_requires_full_access_and_updates_every_client() {
     timeout(Duration::from_secs(30), async {
         let home = tempfile::tempdir().unwrap();
         let profile = crate::profile::Profile::acquire(home.path()).unwrap();
@@ -375,7 +325,6 @@ async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
         tokio::join!(a.init(), b.init());
         let target = json!({"target":"inbox"});
         let nav = "outlook_navigate";
-        assert!(menu.test_command("select", Some(Policy::Headers)));
         assert_eq!(a.tool(nav, target.clone()).await["code"], "access_denied");
         assert!(menu.test_command("select", Some(Policy::Full)));
         let results = a.tool("outlook_search", json!({"query":"Friday"})).await;
@@ -384,24 +333,14 @@ async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
             b.tool("outlook_status", json!({})).await["view"],
             results["view"]
         );
-        assert!(menu.test_command("select", Some(Policy::Restricted)));
-        let question = a.tool(nav, target.clone()).await;
-        assert_eq!(
-            question["review"],
-            json!({"kind":"navigate","target":"inbox"})
-        );
-        let changed = answer(json!({"target":"archive"}), &question, "allow_once");
-        assert_eq!(a.tool(nav, changed).await["code"], "invalid_confirmation");
-        let question = a.tool(nav, target.clone()).await;
-        let denied = answer(target.clone(), &question, "deny");
-        assert_eq!(a.tool(nav, denied).await["code"], "review_denied");
-        let question = a.tool(nav, target.clone()).await;
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert_eq!(a.tool(nav, target.clone()).await["code"], "access_denied");
         assert_eq!(
             b.tool("outlook_status", json!({})).await["view"],
             results["view"]
         );
-        let approved = answer(target, &question, "allow_once");
-        let inbox = a.tool(nav, approved.clone()).await;
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let inbox = a.tool(nav, target).await;
         assert_eq!(inbox["view"]["folder"], "inbox");
         assert_eq!(inbox["view"]["search_active"], false);
         assert!(inbox.get("headers").is_none());
@@ -409,10 +348,8 @@ async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
             b.tool("outlook_status", json!({})).await["view"],
             inbox["view"]
         );
-        assert_eq!(a.tool(nav, approved).await["code"], "invalid_confirmation");
         let stale = json!({"id":results["headers"][0]["id"]});
         assert_eq!(b.tool("outlook_read", stale).await["code"], "stale_id");
-        assert!(menu.test_command("select", Some(Policy::Full)));
         let other = b.tool(nav, json!({"target":"other"})).await;
         assert_eq!(other["view"]["tab"], "other");
         assert_eq!(
@@ -427,7 +364,7 @@ async fn navigation_is_bound_to_the_approved_target_and_updates_every_client() {
 
 #[tokio::test]
 #[ignore = "offline Chrome"]
-async fn folder_paths_are_private_and_confirmation_is_bound_to_the_exact_folder() {
+async fn folder_paths_and_navigation_require_full_access() {
     timeout(Duration::from_secs(30), async {
         let home = tempfile::tempdir().unwrap();
         let profile = crate::profile::Profile::acquire(home.path()).unwrap();
@@ -436,48 +373,23 @@ async fn folder_paths_are_private_and_confirmation_is_bound_to_the_exact_folder(
         client.init().await;
         let folders = "outlook_list_folders";
         let nav = "outlook_navigate";
-        assert!(menu.test_command("select", Some(Policy::Headers)));
         assert_eq!(
             client.tool(folders, json!({})).await["code"],
             "access_denied"
         );
-        assert!(menu.test_command("select", Some(Policy::Restricted)));
-        let ask = client.tool(folders, json!({})).await;
-        assert!(!ask.to_string().contains("Project North"));
-        let page = client
-            .tool(folders, answer(json!({}), &ask, "allow_once"))
-            .await;
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let page = client.tool(folders, json!({})).await;
+        assert_eq!(
+            page["folders"][1]["path"],
+            json!(["Project North", "Alerts"])
+        );
         let north = json!({"target":"folder","folder_id":page["folders"][1]["folder_id"]});
-        let south = json!({"target":"folder","folder_id":page["folders"][3]["folder_id"]});
-        let ask = client.tool(nav, north.clone()).await;
-        assert_eq!(ask["review"]["path"], json!(["Project North", "Alerts"]));
-        assert_eq!(
-            client
-                .tool(nav, answer(south.clone(), &ask, "allow_once"))
-                .await["code"],
-            "invalid_confirmation"
-        );
-        let ask = client.tool(nav, north.clone()).await;
-        let revoked = answer(north.clone(), &ask, "allow_once");
-        assert!(menu.test_command("select", Some(Policy::Headers)));
-        assert!(menu.test_command("select", Some(Policy::Restricted)));
-        assert_eq!(
-            client.tool(nav, revoked).await["code"],
-            "invalid_confirmation"
-        );
-        let ask = client.tool(nav, north.clone()).await;
-        let approved = answer(north.clone(), &ask, "allow_once");
-        let response = client.tool(nav, approved.clone()).await;
+        let response = client.tool(nav, north).await;
         assert_eq!(response["view"]["folder"], "custom");
-        assert_eq!(
-            client.tool(nav, approved).await["code"],
-            "invalid_confirmation"
-        );
         let status = client.tool("outlook_status", json!({})).await;
         assert!(!status.to_string().contains("North"));
         let page = client.tool("outlook_list_visible", json!({})).await;
         assert_eq!(page["headers"][0]["subject"], "Northern pipeline");
-        assert!(menu.test_command("select", Some(Policy::Full)));
         let page = client.tool(folders, json!({})).await;
         let south = json!({"target":"folder","folder_id":page["folders"][3]["folder_id"]});
         assert_eq!(

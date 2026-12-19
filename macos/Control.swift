@@ -2,28 +2,34 @@ import Foundation
 import Darwin
 
 enum Policy: String, Codable, CaseIterable {
-    case headers, restricted, full
+    case headers, full
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        guard let policy = Policy(rawValue: raw == "restricted" ? "headers" : raw) else {
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Unknown access mode")
+        }
+        self = policy
+    }
 
     var title: String {
         switch self {
-        case .headers: "Headers Only"
-        case .restricted: "Restricted"
-        case .full: "Full Read"
+        case .headers: "Headers"
+        case .full: "Full Access"
         }
     }
 
     var description: String {
         switch self {
         case .headers: "Sender, subject and date"
-        case .restricted: "Ask to navigate, search or read"
-        case .full: "Navigate, search and read freely"
+        case .full: "Browse folders, search and read"
         }
     }
 
     var symbol: String {
         switch self {
         case .headers: "list.bullet"
-        case .restricted: "checkmark.shield"
         case .full: "lock.open"
         }
     }
@@ -48,7 +54,6 @@ struct Entry: Decodable, Equatable {
     var result: String {
         switch outcome {
         case "ok": "OK"
-        case "asked": "Asked in chat"
         case "denied": "Denied"
         case "cancelled": "Cancelled"
         case "idle": "1 hour idle"

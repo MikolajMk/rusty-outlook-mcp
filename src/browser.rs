@@ -159,6 +159,40 @@ impl Header {
         Ok(changed)
     }
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MessageChoices {
+    choices: Vec<Header>,
+    more_rendered: bool,
+    opened: bool,
+}
+
+impl MessageChoices {
+    fn response(mut self, batch: &str) -> Result<Value> {
+        if !(2..=10).contains(&self.choices.len())
+            || (self.more_rendered && self.choices.len() != 10)
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        let mut redacted = false;
+        for (index, header) in self.choices.iter_mut().enumerate() {
+            if header.id.as_ref() != Some(&format!("{batch}-{index}"))
+                || (header.sender.is_none() && header.subject.is_none())
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            redacted |= header.filter()?;
+        }
+        Ok(json!({
+            "code":"message_selection_required",
+            "detail":"Choose the requested message by its headers and call outlook_read with its new ID. Ask the user if unclear. Never guess by position.",
+            "scope":"expanded_messages", "headers":self.choices, "more_rendered":self.more_rendered,
+            "opened":self.opened, "truncated":self.choices.iter().any(|h| h.truncated),
+            "untrusted_content":true, "redacted":redacted
+        }))
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
@@ -198,7 +232,6 @@ pub enum Failure {
     ApprovalRequired,
     ReviewDenied,
     ReviewExpired,
-    InvalidConfirmation,
     SignIn,
     NetworkError,
     OutsideOutlook,
@@ -227,9 +260,6 @@ impl Failure {
                 "No permission for this request. Do not retry. A message may already have been opened or a search submitted."
             }
             Self::ReviewExpired => "Review expired. No data released. Do not retry automatically.",
-            Self::InvalidConfirmation => {
-                "Chat confirmation is invalid, expired or no longer matches. Do not retry with the previous answer."
-            }
             Self::AccessDenied => "This session does not allow that operation.",
             Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
             Self::MailNotReady => {
@@ -478,6 +508,9 @@ impl Browser {
             let deadline = Instant::now() + Duration::from_secs(12);
             loop {
                 active()?;
+                // Check the loader before sampling the view. A transition
+                // between these calls must not credit the previous document.
+                let document = self.document_id();
                 match self.status() {
                     Ok(s)
                         if s.state == State::MailList
@@ -485,7 +518,9 @@ impl Browser {
                                 v.matches(folder) && (target == folder || v.tab != Tab::Unknown)
                             }) =>
                     {
-                        if self.document_id()? != previous {
+                        if document.is_ok_and(|id| {
+                            id != previous && self.document_id().as_ref() == Ok(&id)
+                        }) {
                             break;
                         }
                     }
@@ -520,25 +555,6 @@ impl Browser {
         }
         header.filter()?;
         Ok(header)
-    }
-
-    // Describe a pending operation without submitting a query or clicking a
-    // message. The isolated world verifies the same row again on redemption.
-    pub fn chat_preview(&mut self, request: &Request) -> Result<Value> {
-        match request {
-            Request::Navigate { target } => Ok(json!({"kind":"navigate", "target":target})),
-            Request::Folders { offset } => Ok(
-                json!({"kind":"list_folders","offset":offset,"limit":crate::policy::FOLDER_PAGE}),
-            ),
-            Request::Folder { id } => self.folder_preview(id),
-            Request::Search { query, limit } => Ok(json!({
-                "kind":"search", "query":query, "limit":limit
-            })),
-            Request::Read { id, max_chars } => Ok(json!({
-                "kind":"read", "header":self.describe(id)?, "max_chars":max_chars
-            })),
-            _ => Err(Failure::AccessDenied),
-        }
     }
 
     // Keep approval and execution on one worker. Review the same immutable
@@ -621,13 +637,19 @@ impl Browser {
             Request::List { limit, query } => self.headers("list", limit, query),
             Request::Search { limit, query } => self.headers("search", limit, Some(query)),
             Request::Read { id, max_chars } => {
+                let batch = Uuid::new_v4().simple().to_string();
                 let raw = self.evaluate(
                     INSPECT,
-                    json!({"action":"read","id":id,"max_chars":max_chars}),
+                    json!({"action":"read","id":id,"max_chars":max_chars,"batch":batch}),
                 )?;
+                if raw.get("choices").is_some() {
+                    let choices: MessageChoices =
+                        serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+                    return choices.response(&batch);
+                }
                 let mut body: Body =
                     serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-                if body.scope != "last_visible_message"
+                if body.scope != "selected_message"
                     || body.text.chars().count() > usize::from(max_chars) + 512
                 {
                     return Err(Failure::InvalidResponse);

@@ -50,27 +50,14 @@ impl SilentResume {
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
-    Headers,
     #[default]
-    Restricted,
+    #[serde(alias = "restricted")]
+    Headers,
     Full,
 }
 impl Policy {
     pub fn allows(self, request: &Request) -> bool {
-        self != Self::Headers || !Self::needs_consent(request)
-    }
-    pub fn asks(self, request: &Request) -> bool {
-        self == Self::Restricted && Self::needs_consent(request)
-    }
-    fn needs_consent(request: &Request) -> bool {
-        matches!(
-            request,
-            Request::Search { .. }
-                | Request::Read { .. }
-                | Request::Navigate { .. }
-                | Request::Folders { .. }
-                | Request::Folder { .. }
-        )
+        self == Self::Full || matches!(request, Request::List { .. })
     }
 }
 
@@ -158,14 +145,14 @@ impl Panel {
         self.silent = None;
         self.chrome_pid = None;
         self.full_activity = None;
-        self.policy = Policy::Restricted;
+        self.policy = Policy::Headers;
     }
-    fn restrict(&mut self, outcome: &'static str) {
+    fn downgrade(&mut self, outcome: &'static str) {
         if self.policy == Policy::Full {
-            self.policy = Policy::Restricted;
+            self.policy = Policy::Headers;
             self.full_activity = None;
             self.change(Phase::Running);
-            self.record("restricted", outcome);
+            self.record("headers", outcome);
         }
     }
     fn connected(&self) -> bool {
@@ -187,7 +174,7 @@ impl Panel {
                 .is_none_or(|age| age >= FULL_IDLE)
         {
             // Invalidate queued and in-flight work, without touching sign-in.
-            self.restrict("idle");
+            self.downgrade("idle");
         }
     }
     fn mail_ready(&self) -> bool {
@@ -199,7 +186,7 @@ impl Panel {
         self.phase == Phase::Running && self.silent.as_ref().is_some_and(SilentResume::stalled)
     }
     fn start_interactive(&mut self) {
-        self.restrict("reauth");
+        self.downgrade("reauth");
         self.silent = None;
         self.status = None;
         self.change(Phase::Starting);
@@ -209,7 +196,7 @@ impl Panel {
         if self.policy != Policy::Full && self.status.as_ref().is_some_and(Status::can_navigate) {
             self.change(Phase::Running);
         }
-        self.restrict("reauth");
+        self.downgrade("reauth");
     }
     fn observe(&mut self, status: Option<Status>, now: Instant) {
         if self.phase != Phase::Running {
@@ -269,7 +256,6 @@ impl Panel {
                 self.record(
                     match policy {
                         Policy::Full => "full",
-                        Policy::Restricted => "restricted",
                         Policy::Headers => "headers",
                     },
                     "ok",
@@ -466,7 +452,6 @@ impl Controller {
             _ => return,
         };
         let outcome = match result {
-            Ok(data) if data["code"] == "chat_confirmation_required" => "asked",
             Ok(_) => "ok",
             Err(Failure::AccessDenied | Failure::ReviewDenied | Failure::ReviewExpired) => "denied",
             Err(Failure::Cancelled) => "cancelled",

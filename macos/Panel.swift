@@ -137,7 +137,7 @@ struct Panel: View {
                     }
                     if (peer.phase == .closed || peer.phase == .requested) && peer.error != "sign_out_failed" {
                         Button(peer.savedProfile == true ? "Reconnect" : "Sign In…") {
-                            model.send(.start, to: peer, policy: model.choice)
+                            model.send(.start, to: peer, policy: .headers)
                         }
                         .buttonStyle(.borderedProminent)
                         .help(peer.savedProfile == true ? "Try to reconnect in the background" :

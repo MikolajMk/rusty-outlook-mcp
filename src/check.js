@@ -29,7 +29,7 @@ async function inspect(request, demo) {
   const search = () => find('#topSearchInput, [role=search] input, input[role=searchbox], ' +
     'input[role=combobox][aria-label*="Search" i], input[role=combobox][aria-label*="Szuk" i]');
   const folders = () => !!find('[role=tree] [role=treeitem], [data-folderid], [data-folder-id]');
-  const rowSelector = '[role=option][data-convid], [role=option][data-itemid], ' +
+  const rowSelector = '[role=option][data-convid], [role=option][data-itemid], [role=option][data-item-id], ' +
     '[role=listbox] [data-focusable-row][role=option]';
   const rows = (root = listRoot()) => root ? [...root.querySelectorAll(rowSelector)].filter(el =>
     shell(el) && !el.closest('[role=search],[role=combobox]') &&
@@ -70,14 +70,19 @@ async function inspect(request, demo) {
       });
   const busy = () => {
     const root = listRoot();
+    // A folder branch can keep loading after the mail list is ready.
+    // Its busy indicator still blocks operations on that tree.
+    const treeOperation = ['folders','folder_info','open_folder'].includes(action);
     return !root || !!root.closest?.('[aria-busy=true]') ||
-      [...root.querySelectorAll('[aria-busy=true]')].some(shell);
+      [...root.querySelectorAll('[aria-busy=true]')].some(el =>
+        shell(el) && (treeOperation || !el.closest('[role=tree]')));
   };
   const controls = selector => [...document.querySelectorAll(selector)].filter(el =>
     outsideMail(el) && !el.closest('[role=listbox],[role=menu],a[href],[role=link]'));
   const label = el => (el.getAttribute('aria-label') || el.innerText || '').trim().toLowerCase();
+  const withoutBadge = name => name.replace(/(?:\s*\(\d+\)|[,\s]+\d+\s+(?:unread(?: (?:items?|messages?))?|nieprzeczytan(?:a|e|ych)(?: wiadomoś(?:ć|ci))?)|\n\s*\d+)$/i,'').trim();
   const tabName = el => {
-    const name = label(el);
+    const name = withoutBadge(label(el));
     if (/^(focused|priorytetowe)$/.test(name)) return 'focused';
     if (/^(other|inne)$/.test(name)) return 'other';
     return null;
@@ -101,8 +106,13 @@ async function inspect(request, demo) {
     return shell(panel) && !panel.closest('[role=option]') ? panel : null;
   };
   const folderName = el => {
-    const name = label(el).replace(/(?:\s*\(\d+\)|[,\s]+\d+\s+(?:unread(?: items?)?|nieprzeczytane|nieprzeczytanych)|\n\s*\d+)$/i,'').trim();
+    const name = withoutBadge(label(el));
     if (['inbox','skrzynka odbiorcza','odebrane'].includes(name)) return 'inbox';
+    // Some themes append a bare count to the accessible label. Require
+    // a separate painted name so custom names like "Archive 2025" survive.
+    if (/^(inbox|skrzynka odbiorcza|odebrane)[,\s]+\d+$/.test(name) &&
+        ['inbox','skrzynka odbiorcza','odebrane'].includes(withoutBadge(el.innerText.trim().toLowerCase())))
+      return 'inbox';
     if (['sent items','sent','elementy wysłane','wysłane'].includes(name)) return 'sent';
     if (['archive','archiwum'].includes(name)) return 'archive';
     return 'unknown';
@@ -172,8 +182,16 @@ async function inspect(request, demo) {
     }
     return Array.from(text.trim()).slice(0, cap).join('') || null;
   };
-  const key = row => row.dataset.convid || row.dataset.itemid
-    ? JSON.stringify([row.dataset.convid, row.dataset.itemid]) : null;
+  const itemSelector = '[data-itemid],[data-item-id]';
+  const itemKey = el => {
+    const a = el.getAttribute('data-itemid'), b = el.getAttribute('data-item-id');
+    return a !== null && b !== null && a !== b ? null : a || b || null;
+  };
+  const key = row => {
+    const id = itemKey(row);
+    if (row.matches(itemSelector) && !id) return null;
+    return row.dataset.convid || id ? JSON.stringify([row.dataset.convid, id]) : null;
+  };
   const subjectSelector = '[data-testid=subject], .TtcXM';
   const dateSelector = '[data-testid=date], .qq2gS';
   const senderField = (row, subject) => {
@@ -255,7 +273,7 @@ async function inspect(request, demo) {
       const fields = header(row);
       const ref = key(row) && (fields.subject || fields.sender) ? batch + '-' + i : null;
       if (ref) handles.set(ref, {
-        row, convid: row.dataset.convid, itemid: row.dataset.itemid,
+        row, convid: row.dataset.convid, itemid: itemKey(row),
         path: location.href, context, view, fields, created: performance.now()
       });
       return { id: ref, ...fields };
@@ -264,7 +282,10 @@ async function inspect(request, demo) {
       order:sorted ? 'newest_first' : 'outlook', more_rendered:items.length > limit};
   };
   const wait = async predicate => {
-    const deadline = performance.now() + (demo ? 900 : 8000);
+    // The demo search also waits for a compositor frame and viewport
+    // observer. They can be delayed on busy, parallel test runners.
+    const demoTimeout = action === 'search' ? 2500 : 900;
+    const deadline = performance.now() + (demo ? demoTimeout : 8000);
     do {
       const result = predicate();
       if (result) return result;
@@ -385,7 +406,10 @@ async function inspect(request, demo) {
       matches[0].click();
     }
     const before = currentView();
-    if (before.search_active || before.folder !== folder) return fail('navigation_unconfirmed');
+    // Bare folder navigation only observes the already requested route.
+    // During hydration the selected tree row may briefly disappear or still
+    // point to search. Never click a tab until its parent is confirmed.
+    if (tab && (before.search_active || before.folder !== folder)) return fail('navigation_unconfirmed');
     let previous;
     // Do not schedule a delayed click after the worker's permission check.
     if (tab && before.tab !== tab) {
@@ -410,8 +434,10 @@ async function inspect(request, demo) {
         candidate = null;
         return null;
       }
-      if (candidate && same(candidate, current)) return status;
-      candidate = capture(current);
+      const context = folderContext();
+      if (candidate && candidate.tab === view.tab && candidate.context === context &&
+          same(candidate.rows, current)) return status;
+      candidate = {rows:capture(current), tab:view.tab, context};
       return null;
     });
     return confirmed || fail('navigation_unconfirmed');
@@ -486,25 +512,64 @@ async function inspect(request, demo) {
   }
   if (action !== 'read' && action !== 'describe') return fail('unsupported');
   const item = handles.get(id);
-  const matchesKey = row => row.dataset.convid === item.convid && row.dataset.itemid === item.itemid;
+  const matchesKey = row => row.dataset.convid === item.convid && key(row) && itemKey(row) === item.itemid;
   const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
   const current = () => item && performance.now() - item.created < 120000 &&
     item.path === location.href && item.context === folderContext() && JSON.stringify(item.view) === JSON.stringify(currentView()) &&
     rows().includes(item.row) &&
     matchesKey(item.row) && matchesHeader(item.row);
   if (busy() || !current()) return fail('stale_id');
-  if (action === 'describe') return { id, ...item.fields };
+  const selected = row => row.getAttribute('aria-selected') === 'true';
+  if (item.choice && !selected(item.row)) return fail('stale_id');
+  if (action === 'describe') return { id, ...(item.choice?.fields || item.fields) };
   handles.clear();
   folderHandles.clear();
   globalThis.outlookSearch = undefined;
-  const selected = row => row.getAttribute('aria-selected') === 'true';
   const opening = !selected(item.row);
-  const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form';
+  const quotes = 'blockquote,#divRplyFwdMsg,.gmail_quote';
+  const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form,' + quotes;
   const paneRoots = () => [...document.querySelectorAll(readingPane)]
     .filter(el => !el.closest(bodySelector + ',' + excluded) && !el.parentElement?.closest(readingPane));
   const bodies = root => [...root.querySelectorAll(bodySelector)]
     .filter(el => visible(el) && !el.parentElement?.closest(bodySelector) &&
       !el.closest(excluded) && (root !== document || el.matches(documentBody)));
+
+  // Read identities from the message boundary outwards, never from HTML
+  // inside the body. A conversation key cannot identify an individual reply.
+  const identify = (body, root) => {
+    let owner = null, itemid = null, convid = null;
+    for (let el = body; el; el = el.parentElement) {
+      if (el.matches(itemSelector)) {
+        const value = itemKey(el);
+        if (!value || (itemid && itemid !== value)) return null;
+        itemid = value;
+        owner = el;
+      }
+      if (el.hasAttribute('data-convid')) {
+        const value = el.dataset.convid;
+        if (!value || (convid && convid !== value)) return null;
+        convid = value;
+      }
+      if (el === root) break;
+    }
+    return {body, owner, itemid, convid};
+  };
+  // Only painted, explicitly labelled fields from this reply's container
+  // can become choices. Do not copy previews, titles or message contents.
+  const replyHeader = ({owner}) => {
+    const unsafe = bodySelector + ',' + excluded + ',[data-testid*=preview i],[data-testid*=snippet i]';
+    const field = selector => {
+      const fields = [...owner.querySelectorAll(selector)].filter(el =>
+        visible(el) && el.closest(itemSelector) === owner &&
+        !el.closest(unsafe) && !el.querySelector(unsafe + ',' + itemSelector));
+      return fields.length === 1 ? fields[0] : null;
+    };
+    const sender = plain(field('[data-testid=sender],[data-testid=sender-name]'), 712);
+    const subject = plain(field(subjectSelector), 762);
+    const date = field(dateSelector + ',time[datetime]');
+    if (!sender && !subject) return null;
+    return {sender, subject, date:plain(date, 612), date_time:timestamp(date)};
+  };
 
   // Remember node identities only. A failed click can leave the row selected
   // over the previous message, even after the client obtains a fresh list.
@@ -531,9 +596,10 @@ async function inspect(request, demo) {
     item.row.click();
   }
   let reason = 'missing_body';
+  let sawGroup = false;
   let candidate;
   const pending = cause => { reason = cause; candidate = undefined; return null; };
-  const body = await wait(() => {
+  const result = await wait(() => {
     // A virtual list may remount the clicked row. Only rebind *after* the
     // authorized click, to a unique row with both original keys and all fields.
     const list = rows();
@@ -546,40 +612,77 @@ async function inspect(request, demo) {
     const active = roots.filter(visible);
     if (active.length > 1) return pending('multiple_bodies');
     if (roots.length && !active.length) return pending('missing_body');
-    const candidates = bodies(active[0] || document);
+    const root = active[0] || document;
+    const candidates = bodies(root).map(body => identify(body, root));
+    // A reply disappearing during a re-render does not make the remaining
+    // reply the intended one. A known message key can still resolve it.
+    if (candidates.length > 1) sawGroup = true;
     if (!candidates.length) return pending('missing_body');
-    if (candidates.length !== 1) return pending('multiple_bodies');
-    const last = candidates[0];
-    if ([...last.querySelectorAll(bodySelector)].filter(visible).length > 1)
-      return pending('multiple_bodies');
-    if (last.closest('[aria-busy=true]')) return pending('busy');
-    let bound = false;
-    for (const field of ['itemid', 'convid']) {
-      if (!item[field]) continue;
-      const owner = last.closest('[data-' + field + ']');
-      if (!owner) continue;
-      if (owner.dataset[field] !== item[field]) return pending('binding_mismatch');
-      if (field === 'itemid' || !item.itemid) bound = true;
+    if (candidates.some(c => !c || (item.convid && c.convid && c.convid !== item.convid)))
+      return pending('binding_mismatch');
+
+    const wanted = item.choice?.itemid || item.itemid;
+    const matches = wanted ? candidates.filter(c => c.itemid === wanted) : [];
+    if (matches.length > 1) return pending('multiple_bodies');
+    if (wanted && !matches.length) return pending('binding_mismatch');
+    if (!wanted && sawGroup && candidates.length === 1) return pending('multiple_bodies');
+    const chosen = matches[0] || (candidates.length === 1 ? candidates[0] : null);
+    if (!chosen) {
+      // Only offer separately identified replies in the selected conversation.
+      // No body text is extracted during this step, even for the first reply.
+      if (!item.convid || root === document ||
+          candidates.some(c => !c.itemid || c.convid !== item.convid || stale.has(c.body)) ||
+          new Set(candidates.map(c => c.itemid)).size !== candidates.length)
+        return pending('multiple_bodies');
+      const replies = candidates.slice(0, 10);
+      if (replies.some(c => c.body.closest('[aria-busy=true]'))) return pending('busy');
+      const fields = replies.map(replyHeader);
+      if (fields.some(h => !h)) return pending('multiple_bodies');
+      const signature = JSON.stringify([candidates.map(c => c.itemid), fields]);
+      if (candidate?.row === row && candidate.signature === signature &&
+          replies.every((c, i) => c.owner === candidate.replies[i].owner && c.body === candidate.replies[i].body)) {
+        const view = currentView(), context = folderContext(), created = performance.now();
+        const choices = replies.map(({itemid, owner}, i) => {
+          const ref = batch + '-' + i;
+          handles.set(ref, {...item, row, view, context, path:location.href, created,
+            choice:{itemid, owner, fields:fields[i]}});
+          return {id:ref, ...fields[i]};
+        });
+        return {choices, more_rendered:candidates.length > choices.length, opened:opening};
+      }
+      reason = 'unstable_body';
+      candidate = {row, signature, replies};
+      return null;
     }
+    const {body, itemid, convid, owner} = chosen;
+    if (item.choice && (owner !== item.choice.owner || convid !== item.convid ||
+        JSON.stringify(replyHeader(chosen)) !== JSON.stringify(item.choice.fields)))
+      return pending('binding_mismatch');
+    const painted = el => visible(el) && !el.closest(quotes);
+    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > 1 ||
+        [...body.querySelectorAll(itemSelector)].some(el => painted(el) && itemKey(el) !== itemid))
+      return pending('multiple_bodies');
+    if (body.closest('[aria-busy=true]')) return pending('busy');
+    const bound = wanted ? itemid === wanted : !!item.convid && convid === item.convid;
     // Reusing a container is safe only with an explicit identity binding
     // and a replacement of the previous contents. An attribute change alone
     // cannot prove that the old message has finished leaving the pane.
-    const previous = stale.get(last);
-    if (previous !== undefined && (!bound || !previous || !visitTextNodes(last, node => !previous.has(node))))
+    const previous = stale.get(body);
+    if (previous !== undefined && (!bound || !previous || !visitTextNodes(body, node => !previous.has(node))))
       return pending('stale_body');
-    if (needsBinding && !bound) return pending('identity_unconfirmed');
-    const text = plain(last, max_chars + 513);
+    if ((wanted || needsBinding) && !bound) return pending('identity_unconfirmed');
+    const text = plain(body, max_chars + 513);
     if (!text) return pending('empty_body');
-    if (candidate?.row === row && candidate.body === last && candidate.text === text) {
-      stale.delete(last);
-      return text;
+    if (candidate?.row === row && candidate.body === body && candidate.text === text &&
+        candidate.itemid === itemid && candidate.convid === convid) {
+      stale.delete(body);
+      const points = Array.from(text);
+      return {text:points.slice(0, max_chars + 512).join(''), truncated:points.length > max_chars + 512,
+              opened:opening, scope:'selected_message'};
     }
     reason = 'unstable_body';
-    candidate = { row, body: last, text };
+    candidate = {row, body, text, itemid, convid};
     return null;
   });
-  if (!body) return fail({reading_pane_unconfirmed: reason});
-  const points = Array.from(body);
-  return { text: points.slice(0, max_chars + 512).join(''), truncated: points.length > max_chars + 512,
-           opened: opening, scope: 'last_visible_message' };
+  return result || fail({reading_pane_unconfirmed: reason});
 }

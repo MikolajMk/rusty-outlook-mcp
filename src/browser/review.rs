@@ -1,4 +1,4 @@
-//! Standalone stdio reviews only. Menu-controlled sessions use chat instead.
+//! Standalone stdio reviews only. Menu sessions enforce the local owner policy.
 use super::{Browser, Failure, Header, Result};
 use serde::Serialize;
 use serde_json::Value;

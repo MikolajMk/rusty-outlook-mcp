@@ -26,7 +26,9 @@ const messages = [
   ['Ada Example', 'Lunch 🍏', 'Monday', 'Lunch at noon.'],
   // These arrive directly in two rule destinations, outside either Inbox tab.
   ['Build Service', 'Northern pipeline', '11:45', 'North job completed.'],
-  ['Build Service', 'Southern pipeline', '11:46', 'South job completed.']
+  ['Build Service', 'Southern pipeline', '11:46', 'South job completed.'],
+  // A grouped sender search with three expanded replies from the same person.
+  ['Jules Fixture', 'Design notes', '11:30', '']
 ];
 const list = document.querySelector('[role=listbox]');
 const pane = document.querySelector('main');
@@ -52,6 +54,28 @@ function render(query, retained = new Map(), subset = null) {
     row.children[2].title = row.children[2].textContent = date;
     row.onclick = () => {
       for (const item of list.children) item.setAttribute('aria-selected', String(item === row));
+      if (sender === 'Jules Fixture') {
+        const thread = document.createElement('section');
+        thread.dataset.appSection = 'ReadingPane';
+        thread.dataset.convid = row.dataset.convid;
+        for (const [minute, text] of [['10','Early draft'], ['20','Revised draft'], ['30','Final draft']]) {
+          const article = document.createElement('article');
+          article.dataset.itemid = 'private-reply-' + minute;
+          article.innerHTML = '<header><span data-testid="sender"></span><span data-testid="subject"></span>' +
+            '<time data-testid="date"></time></header><div role="document"></div>';
+          article.querySelector('[data-testid=sender]').textContent = sender;
+          article.querySelector('[data-testid=subject]').textContent = subject;
+          const time = article.querySelector('time');
+          time.dateTime = '2026-01-02T11:' + minute + ':00Z';
+          time.textContent = '11:' + minute;
+          const body = article.querySelector('[role=document]');
+          body.textContent = text;
+          body.insertAdjacentHTML('beforeend', '<blockquote><div role="document">Quoted reply</div></blockquote>');
+          thread.append(article);
+        }
+        pane.replaceChildren(thread);
+        return;
+      }
       const body = document.createElement('div');
       body.setAttribute('role','document');
       body.dataset.convid = row.dataset.convid;

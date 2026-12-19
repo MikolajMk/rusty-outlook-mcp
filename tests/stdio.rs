@@ -182,6 +182,38 @@ async fn demo_reads_searches_and_invalidates_handles() {
         assert_eq!(inbox["view"]["folder"], "inbox");
         assert_eq!(inbox["view"]["search_active"], false);
         assert!(inbox.get("headers").is_none());
+        let thread = call(
+            &c,
+            "outlook_search",
+            json!({"query":"Jules Fixture"}),
+            false,
+        )
+        .await;
+        let choices = call(
+            &c,
+            "outlook_read",
+            json!({"id":thread["headers"][0]["id"],"max_chars":5000}),
+            false,
+        )
+        .await;
+        assert_eq!(choices["code"], "message_selection_required");
+        assert!(!choices.to_string().contains("draft"));
+        assert!(!choices.to_string().contains("private-"));
+        let target = choices["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["date"] == "11:20")
+            .unwrap();
+        let reply = call(
+            &c,
+            "outlook_read",
+            json!({"id":target["id"],"max_chars":5000}),
+            false,
+        )
+        .await;
+        assert_eq!(reply["message"]["text"], "Revised draft");
+        assert_eq!(reply["message"]["opened"], false);
         let threat = call(&c, "outlook_search", json!({"query":"untrusted"}), false).await;
         assert_eq!(threat["redacted"], true);
         assert_eq!(

@@ -39,7 +39,6 @@ struct LoginWindow {
 final class MenuModel: ObservableObject {
     @Published var peers: [Snapshot] = []
     @Published var selected: Int32?
-    @Published var choice = Policy.restricted
     enum Page { case dashboard, permissions, activity }
     @Published var page = Page.dashboard
     @Published var setupExpanded = false
@@ -58,7 +57,7 @@ final class MenuModel: ObservableObject {
     var current: Snapshot? { peers.first { $0.pid == selected } ?? peers.first }
     var policy: Policy {
         if let current, current.active { return current.policy }
-        return choice
+        return .headers
     }
 
     func showDashboard() {
@@ -70,7 +69,6 @@ final class MenuModel: ObservableObject {
     func follow(_ pid: Int32) {
         selected = pid
         warning = nil
-        choice = .restricted
         showDashboard()
     }
 
@@ -99,7 +97,7 @@ final class MenuModel: ObservableObject {
             selected = live.first?.pid
         } else if !live.contains(where: { $0.pid == selected }) {
             if let pid = live.first?.pid { follow(pid) }
-            else { selected = nil; choice = .restricted; showDashboard() }
+            else { selected = nil; showDashboard() }
         }
         let needsLease = live.contains { $0.active || $0.phase == .starting }
         if needsLease && activity == nil {
@@ -122,7 +120,6 @@ final class MenuModel: ObservableObject {
             let result = await control.request(peer.pid, cmd)
             if let result, result.accepted {
                 if let index = peers.firstIndex(where: { $0.pid == peer.pid }) { peers[index] = result }
-                if action == .end || action == .signOut { choice = .restricted }
             } else {
                 warning = "Session changed. Check permissions."
             }
@@ -132,19 +129,16 @@ final class MenuModel: ObservableObject {
     }
 
     func choose(_ mode: Policy) {
-        guard let peer = current, peer.active else {
-            if mode != .full { choice = mode }
-            return
-        }
+        guard let peer = current, peer.active else { return }
         guard mode != peer.policy, mode != .full || peer.signedIn else { return }
         if mode == .full {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Allow Full Read?"
+            alert.messageText = "Allow Full Access?"
             let who = peer.isShared ? "All clients with the HTTP token" : "This client"
-            alert.informativeText = who + " can navigate, search and read without asking. After one hour of inactivity, access returns to Restricted. Opening mail may mark it as read."
+            alert.informativeText = who + " can browse folders, search and read mail. Read-only access returns to Headers after one idle hour. Opening mail may mark it as read."
             alert.addButton(withTitle: "Cancel")
-            alert.addButton(withTitle: "Allow Full Read")
+            alert.addButton(withTitle: "Allow Full Access")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         send(.select, to: peer, policy: mode)

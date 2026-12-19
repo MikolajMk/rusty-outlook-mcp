@@ -1,6 +1,6 @@
 [package]
 name = "outlook-mcp"
-version = "0.12.0"
+version = "0.13.0"
 edition = "2024"
 publish = false
 description = "Local MCP server for Outlook Web with an isolated Chrome session"

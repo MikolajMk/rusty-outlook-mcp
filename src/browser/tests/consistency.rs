@@ -1,6 +1,6 @@
 use super::*;
 
-fn app(b: &mut Browser, expression: &str) {
+pub(super) fn app(b: &mut Browser, expression: &str) {
     let reply = b
         .chrome
         .call("Runtime.evaluate", json!({"expression":expression}))
@@ -198,4 +198,60 @@ fn neither_preselection_nor_a_remounted_old_body_proves_message_identity() {
             ))
         );
     }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn inbox_waits_for_hydration_while_unrelated_folder_branches_load() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        go(folders[0],tabs[0]);
+        folders[0].dataset.folderid='opaque-inbox';
+        folders[0].setAttribute('aria-label','Loading');
+        folders[3].setAttribute('aria-busy','true');
+        tabs[0].setAttribute('aria-label','Focused, 3 unread messages');
+        setTimeout(() => {
+            folders[0].setAttribute('aria-label','Inbox, 8 unread messages');
+            render('',new Map(),[1]);
+        },350);
+    "#,
+    );
+    let status = inbox(&mut b, json!({"action":"navigate","target":"inbox"})).unwrap();
+    assert_eq!(status["rendered_rows"], 1);
+    assert_eq!(
+        status["view"],
+        json!({"folder":"inbox","tab":"focused","search_active":false})
+    );
+    for label in [
+        "Skrzynka odbiorcza, 8 nieprzeczytanych wiadomości",
+        "Inbox 8",
+        "Inbox, 1 unread message",
+    ] {
+        app(
+            &mut b,
+            &format!("folders[0].setAttribute('aria-label','{label}');"),
+        );
+        assert_eq!(
+            inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["folder"],
+            "inbox"
+        );
+    }
+    app(
+        &mut b,
+        "folders[0].setAttribute('aria-label','Archive 2025');",
+    );
+    assert_eq!(
+        inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["folder"],
+        "unknown"
+    );
+    app(
+        &mut b,
+        "folders[0].setAttribute('aria-label','Sent Items');",
+    );
+    assert_eq!(
+        inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["folder"],
+        "unknown"
+    );
 }
