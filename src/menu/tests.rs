@@ -75,11 +75,14 @@ fn permissions_are_local_versioned_and_client_specific() {
 }
 
 #[test]
-fn full_read_idles_to_restricted_but_preserves_the_tab_and_requires_review() {
+fn full_read_returns_to_restricted_after_one_idle_hour_and_keeps_the_tab() {
     let c = running(Policy::Restricted);
     assert!(c.test_command("select", Some(Policy::Full)));
     let revision = c.revision();
-    c.with(|p| p.full_activity = Some(SystemTime::now() - FULL_IDLE + Duration::from_secs(10)));
+    for minutes in [15, 59] {
+        c.with(|p| p.full_activity = Some(SystemTime::now() - Duration::from_secs(minutes * 60)));
+        assert_eq!(c.status()["menu"]["policy"], "full");
+    }
     let before = c.with(|p| p.full_activity);
     c.handle(Command::Status);
     c.update(Some(mail()));
@@ -87,7 +90,7 @@ fn full_read_idles_to_restricted_but_preserves_the_tab_and_requires_review() {
     assert_eq!(c.with(|p| p.full_activity), before);
     c.used();
     assert!(c.with(|p| p.full_activity) > before);
-    c.test_idle();
+    c.with(|p| p.full_activity = Some(SystemTime::now() - Duration::from_secs(3600)));
     assert_ne!(c.revision(), revision);
     let status = c.status();
     assert_eq!(status["state"], "mail_list");

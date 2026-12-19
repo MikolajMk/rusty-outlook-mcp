@@ -106,7 +106,7 @@ final class MenuModel: ObservableObject {
             alert.alertStyle = .warning
             alert.messageText = "Allow Full Read?"
             let who = peer.isShared ? "All clients with the HTTP token" : "This client"
-            alert.informativeText = who + " can search and read without asking. After 15 minutes of inactivity, access returns to Restricted. Opening mail may mark it as read."
+            alert.informativeText = who + " can search and read without asking. After one hour of inactivity, access returns to Restricted. Opening mail may mark it as read."
             alert.addButton(withTitle: "Cancel")
             alert.addButton(withTitle: "Allow Full Read")
             guard alert.runModal() == .alertSecondButtonReturn else { return }

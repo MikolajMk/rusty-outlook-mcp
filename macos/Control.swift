@@ -49,7 +49,7 @@ struct Entry: Decodable, Equatable {
         case "asked": "Asked in chat"
         case "denied": "Denied"
         case "cancelled": "Cancelled"
-        case "idle": "15 min idle"
+        case "idle": "1 hour idle"
         case "reauth": "Sign-in required"
         default: "Error"
         }

@@ -140,6 +140,39 @@ async fn endpoint_rejects_bad_auth_origins_forwarding_and_oversize() {
 
 #[tokio::test]
 #[ignore = "offline Chrome"]
+async fn twenty_concurrent_header_lists_reach_their_own_clients() {
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let (_worker, queue, _menu) = Worker::offline_shared(profile);
+        let (client, server) = start(queue).await;
+        client.init().await;
+        let mut calls = JoinSet::new();
+        for id in 1..=20 {
+            let peer = Client { id, ..client };
+            calls.spawn(async move {
+                let sender = if id % 2 == 0 {
+                    "Ada Example"
+                } else {
+                    "Sam Example"
+                };
+                let result = peer
+                    .tool("outlook_list_visible", json!({"limit":1,"query":sender}))
+                    .await;
+                assert_eq!(result["headers"][0]["sender"], sender);
+            });
+        }
+        while let Some(call) = calls.join_next().await {
+            call.unwrap();
+        }
+        server.abort();
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "offline Chrome"]
 async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
     timeout(Duration::from_secs(30), async {
         let home = tempfile::tempdir().unwrap();

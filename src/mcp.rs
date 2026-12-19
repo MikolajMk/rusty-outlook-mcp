@@ -103,7 +103,7 @@ fn catalog(mode: Mode) -> Vec<Tool> {
 impl ServerHandler for Outlook {
     fn get_info(&self) -> ServerConfig {
         let scope = if self.mode == Mode::Http {
-            "All connected clients share one Outlook view, permission scope and session. A new search or list replaces IDs for every client. Never close the shared session unless explicitly asked. Full Read returns to Restricted after 15 minutes without a successful mail operation. Only the owner can sign out. The saved browser profile grants no access by itself. "
+            "All connected clients share one Outlook view, permission scope and session. A new search or list replaces IDs for every client. Never close the shared session unless explicitly asked. Full Read returns to Restricted after one hour without a successful mail operation. Only the owner can sign out. The saved browser profile grants no access by itself. "
         } else {
             ""
         };

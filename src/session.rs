@@ -22,6 +22,8 @@ const APPROVAL: Duration = Duration::from_secs(5 * 60);
 const MAX_SESSION: Duration = Duration::from_secs(30 * 60);
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHAT_TTL: Duration = Duration::from_secs(120);
+// The job already running in Chrome does not occupy a waiting slot.
+const QUEUE_CAPACITY: usize = 20;
 
 // One pending operation per shared view. No mail text, chat transcript or
 // approval is persisted. The client must repeat the exact typed request.
@@ -345,13 +347,25 @@ pub struct Worker {
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
+type QueuedWork = (Work, Option<Uuid>);
+
 #[derive(Clone)]
 pub struct Queue {
-    sender: mpsc::SyncSender<(Work, Option<uuid::Uuid>)>,
+    sender: mpsc::SyncSender<QueuedWork>,
     menu: Option<Controller>,
     revoke: Arc<AtomicBool>,
 }
 impl Queue {
+    fn channel(menu: Option<Controller>) -> (Self, mpsc::Receiver<QueuedWork>) {
+        let (sender, receiver) = mpsc::sync_channel(QUEUE_CAPACITY);
+        let queue = Self {
+            sender,
+            menu,
+            revoke: Arc::new(AtomicBool::new(false)),
+        };
+        (queue, receiver)
+    }
+
     pub fn try_send(&self, work: Work) -> Result<(), mpsc::TrySendError<Work>> {
         // A status request must not compete with mail or wait for another
         // client's approval dialog. Reading the panel cannot extend the grant.
@@ -408,15 +422,10 @@ impl Worker {
         Self::start(session, listener)
     }
     fn start(mut session: Session, listener: Option<Listener>) -> std::io::Result<(Self, Queue)> {
-        let (send, recv) = mpsc::sync_channel(1);
         let menu = session.menu.clone();
+        let (queue, recv) = Queue::channel(menu.clone());
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
-        let queue = Queue {
-            menu: menu.clone(),
-            sender: send,
-            revoke: Arc::new(AtomicBool::new(false)),
-        };
         let revoke = queue.revoke.clone();
         let thread = std::thread::Builder::new()
             .name("outlook-session".into())
@@ -687,21 +696,39 @@ mod tests {
     }
 
     #[test]
-    fn close_revokes_pending_review_even_when_queue_is_full() {
-        let (sender, _rx) = mpsc::sync_channel(1);
-        let q = Queue {
-            menu: None,
-            sender,
-            revoke: Arc::new(AtomicBool::new(false)),
+    fn twenty_waiting_jobs_preserve_order_without_blocking_status_or_revocation() {
+        let menu = Controller::shared();
+        let (queue, receiver) = Queue::channel(Some(menu.clone()));
+        let submit = |request| {
+            let (reply, result) = oneshot::channel();
+            queue
+                .try_send(Work {
+                    request,
+                    chat_reply: None,
+                    reply,
+                })
+                .map(|_| result)
         };
-        let work = |request| Work {
-            request,
-            chat_reply: None,
-            reply: oneshot::channel().0,
+        let list = |index: usize| Request::List {
+            limit: 1,
+            query: Some(index.to_string()),
         };
-        assert!(q.try_send(work(Request::Status)).is_ok());
-        assert!(q.try_send(work(Request::Close)).is_err());
-        assert!(q.revoke.load(Ordering::Acquire));
+        // Hold the receiver still so the capacity check cannot race the worker.
+        let waiting: Vec<_> = (0..20).map(|i| submit(list(i)).unwrap()).collect();
+        assert!(matches!(submit(list(20)), Err(mpsc::TrySendError::Full(_))));
+        let mut status = submit(Request::Status).unwrap();
+        assert_eq!(status.try_recv().unwrap().unwrap()["menu"]["shared"], true);
+        assert!(matches!(
+            submit(Request::Close),
+            Err(mpsc::TrySendError::Full(_))
+        ));
+        assert!(queue.revoke.load(Ordering::Acquire));
+        for (i, _reply) in waiting.into_iter().enumerate() {
+            let (work, revision) = receiver.try_recv().unwrap();
+            assert_eq!(work.request, list(i));
+            assert_eq!(revision, Some(menu.revision()));
+        }
+        assert!(submit(list(20)).is_ok());
     }
 
     #[test]

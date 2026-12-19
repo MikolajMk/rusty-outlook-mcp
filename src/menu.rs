@@ -12,7 +12,7 @@ pub use transport::Listener;
 pub(crate) use transport::private_dir;
 use uuid::Uuid;
 
-const FULL_IDLE: Duration = Duration::from_secs(15 * 60);
+const FULL_IDLE: Duration = Duration::from_secs(60 * 60);
 const LEASE: Duration = Duration::from_secs(15);
 const REQUEST: Duration = Duration::from_secs(300);
 

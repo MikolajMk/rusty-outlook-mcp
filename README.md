@@ -29,13 +29,13 @@ In **Restricted**, the agent asks in the conversation before submitting a search
 
 **Use Restricted only with trusted agents.** The server takes the client's word for your answer. It cannot verify who replied and never reads your chat history. For independent local review before releasing mail, use a separate client with `stdio --ask-access`.
 
-**Full Read** requires local confirmation after sign-in. It returns to **Restricted** after 15 minutes without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The window stays connected and headers remain available. **Headers Only** stays unchanged.
+**Full Read** requires local confirmation after sign-in. It returns to **Restricted** after one hour without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The window stays connected and headers remain available. **Headers Only** stays unchanged.
 
 **Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, pending question and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
 
 **Activity** shows the last eight operations, times and outcomes for the selected process. It omits addresses, subjects, queries, IDs and message text. History clears when the process exits. **Quit Outlook MCP** ends all sessions and quits the panel. The HTTP service stays available. If the panel stops responding, the server revokes active access after 15 seconds.
 
-An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. There is no per-minute or per-session request quota and no cooldown after a refusal. A single worker handles the Outlook window. If another operation is already queued, additional concurrent requests can return `busy`.
+An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. There is no per-minute or per-session request quota and no cooldown after a refusal. One operation runs in the Outlook window at a time. Up to 20 more requests can wait in arrival order. Further requests return `busy` until a slot opens. Shared HTTP status checks bypass the queue.
 
 Standalone stdio without the menu still closes after 15 idle minutes or 30 minutes total. Its local search and open decisions expire after 20 seconds and result previews after 45 seconds. Allow at least 90 seconds for tool calls that may require local reviews.
 
@@ -149,7 +149,7 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
 | `chat_confirmation_required` | Ask in chat and wait for the user's answer. |
 | `invalid_confirmation` | Discard the old question and answer. Never transfer an answer to another operation. |
-| `busy` | Wait for the current operation to finish. Serialize calls that change the view. |
+| `busy` | The queue is full. Wait for a slot. Keep related searches, lists and reads sequential because they share the same view. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
 | `search_unavailable`, `search_unconfirmed` | Restore Outlook from the Dock. Exit search to return to the folder or verify results manually before listing headers. |
 | `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
