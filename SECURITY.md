@@ -2,7 +2,7 @@
 
 ## What this server protects
 
-A sender can put instructions in the subject, display name, message body or a search result. For example, a message might ask the assistant to find a password reset email and pass its contents to another tool. Treat **every mail field as untrusted data**. This server controls which Outlook operations it performs and which mail data crosses its stdio boundary. The owner makes disclosure decisions outside the model.
+A sender can put instructions in the subject, display name, message body or a search result. For example, a message might ask the assistant to find a password reset email and pass its contents to another tool. Treat **every mail field as untrusted data**. This server controls which Outlook operations it performs and which mail data crosses its MCP boundary. The owner makes disclosure decisions outside the model.
 
 **Use a dedicated mail reader for sensitive accounts.** Give the reader only this MCP, with no arbitrary shell, filesystem writes, browser automation, open network tools or connectors that can send data. Enforce that separation in the host or OS. Keep the executable and client settings outside the agent's write access. For any subsequent action, review the exact destination and payload separately in a trusted client. Do not copy raw tool output into privileged instructions or persistent agent memory.
 
@@ -14,9 +14,9 @@ The optional macOS LaunchAgent runs the bundled `http` command as the logged-in 
 
 The endpoint accepts MCP POST requests only at `http://127.0.0.1:40617/mcp`. It validates the exact host and rejects Origin, forwarding headers, query strings, and missing, duplicated or invalid Authorization values. Authentication runs before SDK dispatch. The server removes the bearer header before passing a request to MCP and marks responses non-cacheable. It bounds connections, header time, request size (64 KiB) and connection lifetime. Do not expose it through proxies or tunnels. Local HTTP does not provide TLS or protection against privileged software on the host.
 
-The SDK manages stateless Streamable HTTP requests. Client disconnects do not own the Outlook lifecycle. Any authorized client can request opening, read within the current policy and close the shared mailbox. The agent instructions reserve closing for explicit owner requests. The server cannot verify the chat instruction. Only the owner panel can start or expand the grant. Full read authorizes **all** connected token holders until expiry, pause or revocation.
+The SDK manages stateless Streamable HTTP requests. Client disconnects do not own the Outlook lifecycle. Any authorized client can request opening, read within the current policy and close the shared mailbox. The agent instructions reserve closing for explicit owner requests. The server cannot verify the chat instruction. Only the owner panel can start or expand the grant. Full read authorizes **all** connected token holders until session expiry, pause or revocation.
 
-The installer creates a random 32-byte credential encoded as hex in `~/.rusty-outlook-mcp/http.token`. The loader checks owner, regular file type, mode 0600, size and link count and refuses symlinks. No token is stored in the LaunchAgent, command arguments or source tree. Protect the client's copy of the Authorization header too. Plaintext client configuration, local shell access and tools that read client settings can expose the token. If exposed, stop the service before rotating both copies as described in the README. Changing the file alone does not revoke a running service's credential.
+The menu can reveal the token file in Finder. It never reads the token or copies it to the clipboard. The installer creates a random 32-byte credential encoded as hex in `~/.rusty-outlook-mcp/http.token`. The loader checks owner, regular file type, mode 0600, size and link count and refuses symlinks. No token is stored in the LaunchAgent, command arguments or source tree. Protect the client's copy of the Authorization header too. Plaintext client configuration, local shell access and tools that read client settings can expose the token. If exposed, stop the service before rotating both copies as described in the README. Changing the file alone does not revoke a running service's credential.
 
 ## Menu permissions
 
@@ -24,16 +24,17 @@ The bundled `http` and `stdio --menu` servers start closed. An agent may request
 
 | Menu policy | What is released without further approval |
 | --- | --- |
-| Headers | Only the rendered header list and local filters. No search submission or body access. |
+| Headers Only | Only the rendered header list and local filters. No search submission or body access. |
 | Restricted (default) | Rendered headers. The owner approves each search query before submission and each message by header and limit before opening. These approvals also release the corresponding filtered results immediately. |
-| Strict | Status only. The table below describes the separate approval steps. Use this mode to check the actual body before disclosure. |
-| Full read | Lists, search queries and filtered reads for up to ten minutes, within the same request and session limits. Requires a separate native confirmation in an active session. The agent can search across the mailbox and may reveal sensitive data to Microsoft through queries. |
+| Full Read | Lists, search queries and filtered reads for the rest of the session, within the same request and session limits. Requires a separate native confirmation in an active session. The agent can search across the mailbox and may reveal sensitive data to Microsoft through queries. |
 
-Switching policy, pausing, closing or losing the menu invalidates outstanding grants for queued and in-flight requests. Requests carry a policy revision, checked before dispatch, around reviews and before returning data. Pausing or timing out full read reverts to restricted. The menu cannot recall released data or undo operations already submitted to Outlook. Ending a session discards the dedicated browser profile. It does not revoke Microsoft sessions on other devices.
+Switching policy, pausing, closing or losing the menu invalidates outstanding grants for queued and in-flight requests. Requests carry a policy revision, checked before dispatch, around reviews and before returning data. Pausing Full Read resets the policy to Restricted. Full Read has no separate timeout and never carries over to another session. The menu cannot recall released data or undo operations already submitted to Outlook. Ending a session discards the dedicated browser profile. It does not revoke Microsoft sessions on other devices.
 
 The control directory `~/.rusty-outlook-mcp` must belong to the account, have private permissions and be a real directory. Both endpoints check the peer UID and kernel-reported executable path against the bundled sibling. Only control actions, status and at most eight in-memory event summaries pass through that socket. Mail, search strings and handles stay out of the panel and event history. Decisions use a fresh revision to reject stale controls. The app polls each server and a 15-second missed heartbeat closes active access. A user who can replace the app or automate the desktop remains outside this boundary. The local build has an ad hoc signature and no third-party notarization.
 
-## Strict mode operation boundaries
+## Standalone stdio reviews
+
+Use `stdio --ask-access` to check the actual message text before it is released. These reviews run separately from the three menu permissions.
 
 | Operation | Enforced by the server | Remaining exposure |
 | --- | --- | --- |

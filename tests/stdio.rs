@@ -135,7 +135,7 @@ async fn demo_reads_searches_and_invalidates_handles() {
         assert_eq!(opened["demo"], true);
         assert_eq!(opened["rendered_rows"], 4);
         let first = call(&c, "outlook_list_visible", json!({"limit":1}), false).await;
-        assert_eq!(first["headers"][0]["subject"], "Projekt Żuraw");
+        assert_eq!(first["headers"][0]["subject"], "Project Crane");
         assert_eq!(first["more_rendered"], true);
         let filtered = call(&c, "outlook_list_visible", json!({"query":"ADA"}), false).await;
         assert_eq!(filtered["headers"].as_array().unwrap().len(), 2);
@@ -154,7 +154,7 @@ async fn demo_reads_searches_and_invalidates_handles() {
             false,
         )
         .await;
-        assert_eq!(body["message"]["text"], "Przegląd");
+        assert_eq!(body["message"]["text"], "Tomorrow");
         assert_eq!(body["message"]["truncated"], true);
         let result = call(&c, "outlook_search", json!({"query":"Friday"}), false).await;
         assert_eq!(result["headers"][0]["subject"], "Weekly update");

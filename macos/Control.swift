@@ -2,23 +2,21 @@ import Foundation
 import Darwin
 
 enum Policy: String, Codable, CaseIterable {
-    case headers, restricted, strict, full
+    case headers, restricted, full
 
     var title: String {
         switch self {
-        case .headers: "Tylko nagłówki"
-        case .restricted: "Ograniczony"
-        case .strict: "Pytaj za każdym razem"
-        case .full: "Pełny odczyt"
+        case .headers: "Headers Only"
+        case .restricted: "Restricted"
+        case .full: "Full Read"
         }
     }
 
     var description: String {
         switch self {
-        case .headers: "Tylko widoczna lista. Bez treści i szukania."
-        case .restricted: "Nagłówki od razu. Zgoda na każdy mail i wyszukanie."
-        case .strict: "Sprawdzaj też każdy wynik przed przekazaniem."
-        case .full: "Odczyt i szukanie bez pytań przez 10 minut."
+        case .headers: "Sender, subject and date"
+        case .restricted: "Ask before each search or read"
+        case .full: "Read and search without prompts"
         }
     }
 
@@ -26,7 +24,6 @@ enum Policy: String, Codable, CaseIterable {
         switch self {
         case .headers: "list.bullet"
         case .restricted: "checkmark.shield"
-        case .strict: "hand.raised"
         case .full: "lock.open"
         }
     }
@@ -37,23 +34,23 @@ struct Entry: Decodable, Equatable {
     let operation, outcome: String
     var description: String {
         switch operation {
-        case "list": "Lista nagłówków"
-        case "search": "Wyszukiwanie"
-        case "read": "Odczyt wiadomości"
-        case "start": "Otwarcie sesji"
-        case "close": "Zamknięcie sesji"
-        case "pause": "Wstrzymanie"
-        case "resume": "Wznowienie"
-        default: Policy(rawValue: operation)?.title ?? "Zmiana uprawnień"
+        case "list": "List headers"
+        case "search": "Search"
+        case "read": "Read message"
+        case "start": "Open session"
+        case "close": "End session"
+        case "pause": "Pause"
+        case "resume": "Resume"
+        default: Policy(rawValue: operation)?.title ?? "Change access"
         }
     }
     var result: String {
         switch outcome {
         case "ok": "OK"
-        case "denied": "Odmowa"
-        case "cancelled": "Anulowano"
-        case "expired": "Koniec 10 min"
-        default: "Błąd"
+        case "denied": "Denied"
+        case "cancelled": "Cancelled"
+        case "expired": "Expired"
+        default: "Error"
         }
     }
 }
@@ -68,27 +65,27 @@ struct Snapshot: Decodable, Equatable, Identifiable {
     // Older stdio processes can remain alive until their host reconnects.
     let shared: Bool?
     var isShared: Bool { shared == true }
-    var clientLabel: String { isShared ? "Wspólna sesja HTTP" : "Lokalny proces · PID \(pid)" }
+    var clientLabel: String { isShared ? "Shared HTTP" : "stdio · PID \(pid)" }
     let accepted, paused: Bool
-    let remaining, fullRemaining: Int?
+    let remaining: Int?
     let state, error: String?
     let history: [Entry]
     var id: Int32 { pid }
     var active: Bool { phase == .running }
     var status: String {
-        if paused { return "Dostęp wstrzymany" }
+        if paused { return "Paused" }
         switch phase {
-        case .closed: return error == nil ? "Sesja zamknięta" : "Nie udało się otworzyć Chrome"
-        case .requested: return "Agent prosi o otwarcie sesji"
-        case .starting: return "Otwieranie Outlooka…"
-        case .closing: return "Zamykanie sesji…"
+        case .closed: return error == nil ? "Closed" : "Chrome unavailable"
+        case .requested: return "Access requested"
+        case .starting: return "Opening…"
+        case .closing: return "Closing…"
         case .running:
             switch state {
-            case "mail_list": return "Skrzynka gotowa"
-            case "sign_in": return "Zaloguj się w Chrome"
-            case "network_error": return "Brak połączenia"
-            case "outside_mail", "outside_outlook": return "Otwórz pocztę w oknie Outlooka"
-            default: return "Czekam na widok poczty"
+            case "mail_list": return "Ready"
+            case "sign_in": return "Sign in via Chrome"
+            case "network_error": return "Offline"
+            case "outside_mail", "outside_outlook": return "Open mail in Outlook"
+            default: return "Waiting for mail"
             }
         }
     }
@@ -167,5 +164,35 @@ actor Control {
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let snapshot = try? decoder.decode(Snapshot.self, from: reply), snapshot.pid == pid else { return nil }
         return snapshot
+    }
+}
+
+// Only manage the existing per-user LaunchAgent. Never run shell commands or
+// accept a label, path, or port from an MCP client.
+extension Control {
+    private static let service = "com.github.mikolajmk.rusty-outlook-mcp.http"
+    private var serviceFile: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents/\(Self.service).plist")
+    }
+    var serviceInstalled: Bool {
+        guard let data = try? Data(contentsOf: serviceFile),
+              let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        else { return false }
+        return plist["Label"] as? String == Self.service &&
+            plist["ProgramArguments"] as? [String] == [binary, "http"]
+    }
+
+    func setHTTP(running: Bool) -> Bool {
+        guard serviceInstalled else { return false }
+        let domain = "gui/\(geteuid())"
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+        task.arguments = running ? ["bootstrap", domain, serviceFile.path] : ["bootout", "\(domain)/\(Self.service)"]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch { return false }
+        task.waitUntilExit()
+        return task.terminationStatus == 0
     }
 }

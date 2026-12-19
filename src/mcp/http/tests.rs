@@ -158,7 +158,7 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
             assert_eq!(status["menu"]["policy"], "restricted");
         }
         let page = a.tool("outlook_list_visible", json!({"limit":1})).await;
-        assert_eq!(page["headers"][0]["subject"], "Projekt Żuraw");
+        assert_eq!(page["headers"][0]["subject"], "Project Crane");
         assert!(menu.test_command("pause", None));
         assert_eq!(b.tool("outlook_status", json!({})).await["state"], "paused");
         for client in [a, b] {

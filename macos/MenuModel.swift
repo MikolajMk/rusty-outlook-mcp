@@ -6,7 +6,12 @@ final class MenuModel: ObservableObject {
     @Published var peers: [Snapshot] = []
     @Published var selected: Int32?
     @Published var choice = Policy.restricted
-    @Published var history = false
+    enum Page { case dashboard, permissions, activity }
+    @Published var page = Page.dashboard
+    @Published var setupExpanded = false
+    @Published var setupHTTP = true
+    @Published var copied: String?
+    @Published var serviceInstalled = false
     @Published private(set) var warning: String?
     @Published private(set) var busy = false
     private let control = Control()
@@ -21,11 +26,17 @@ final class MenuModel: ObservableObject {
         return choice
     }
 
+    func showDashboard() {
+        page = .dashboard
+        setupExpanded = false
+        copied = nil
+    }
+
     func follow(_ pid: Int32) {
         selected = pid
         warning = nil
         choice = .restricted
-        history = false
+        showDashboard()
     }
 
     func start() {
@@ -42,7 +53,9 @@ final class MenuModel: ObservableObject {
         guard !busy else { return }
         let stamp = generation
         let live = await control.scan()
+        let installed = await control.serviceInstalled
         guard stamp == generation else { return }
+        if serviceInstalled != installed { serviceInstalled = installed }
         let newShared = !peers.contains(where: \.isShared) && live.first?.isShared == true
         let preferShared = newShared && current?.active != true
         if peers != live { peers = live }
@@ -50,12 +63,12 @@ final class MenuModel: ObservableObject {
             selected = live.first?.pid
         } else if !live.contains(where: { $0.pid == selected }) {
             if let pid = live.first?.pid { follow(pid) }
-            else { selected = nil; choice = .restricted; history = false }
+            else { selected = nil; choice = .restricted; showDashboard() }
         }
         let needsLease = live.contains { $0.active || $0.phase == .starting }
         if needsLease && activity == nil {
             activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiatedAllowingIdleSystemSleep],
-                reason: "Monitorowanie dostępu do poczty")
+                reason: "Monitor Outlook access")
         } else if !needsLease, let activity {
             ProcessInfo.processInfo.endActivity(activity)
             self.activity = nil
@@ -75,7 +88,7 @@ final class MenuModel: ObservableObject {
                 if let index = peers.firstIndex(where: { $0.pid == peer.pid }) { peers[index] = result }
                 if action == .end { choice = .restricted }
             } else {
-                warning = "Stan sesji się zmienił. Sprawdź bieżący tryb."
+                warning = "Session changed. Check permissions."
             }
             busy = false
             await refresh()
@@ -91,14 +104,31 @@ final class MenuModel: ObservableObject {
         if mode == .full {
             let alert = NSAlert()
             alert.alertStyle = .warning
-            alert.messageText = "Włączyć pełny odczyt na 10 minut?"
-            let scope = peer.isShared ? "Zgoda obejmie wszystkie wątki i klientów z tokenem HTTP. " : ""
-            alert.informativeText = scope + "Agent może bez pytań wyszukiwać i czytać wiadomości, także z otwartej skrzynki współdzielonej. Tekst trafi do klienta AI. Zapytania trafią do Microsoftu. Outlook może oznaczyć wiadomości jako przeczytane. Po 10 minutach wróci tryb ograniczony."
-            alert.addButton(withTitle: "Anuluj")
-            alert.addButton(withTitle: "Włącz pełny odczyt")
+            alert.messageText = "Allow Full Read for this session?"
+            let who = peer.isShared ? "All clients with the HTTP token" : "This client"
+            alert.informativeText = who + " can search and read without asking. Opening mail may mark it as read. Pause or end the session to revoke access."
+            alert.addButton(withTitle: "Cancel")
+            alert.addButton(withTitle: "Allow Full Read")
             guard alert.runModal() == .alertSecondButtonReturn else { return }
         }
         send(.select, to: peer, policy: mode)
+    }
+
+    func setHTTP(running: Bool) {
+        guard serviceInstalled, !busy else { return }
+        let http = peers.first(where: \.isShared)
+        guard running == (http == nil), http == nil || http?.phase == .closed else { return }
+        busy = true
+        generation += 1
+        warning = nil
+        Task {
+            let success = await control.setHTTP(running: running)
+            if !success {
+                warning = running ? "Couldn’t start the HTTP server." : "Couldn’t stop the HTTP server."
+            }
+            busy = false
+            await refresh()
+        }
     }
 
     func endAll() async {

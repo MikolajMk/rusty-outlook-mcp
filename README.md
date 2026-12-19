@@ -1,35 +1,40 @@
 # rusty-outlook-mcp
 
-Lokalny serwer MCP dla Outlooka w przeglądarce na macOS. W osobnym oknie Chrome można sprawdzić stan skrzynki, pobrać nagłówki, wyszukać wiadomości i odczytać tekst z panelu podglądu. Serwer korzysta z interfejsu Outlook Web. To niezależny projekt, bez wsparcia Microsoftu.
+A local, read-only MCP server for Outlook Web on macOS. It opens a dedicated Chrome profile, reads visible headers, searches Outlook and extracts filtered text from the reading pane. This independent project uses the Outlook Web interface and has no Microsoft affiliation.
 
-**Otwieranie wiadomości może oznaczyć ją jako przeczytaną.** Serwer nie wysyła poczty, nie usuwa wiadomości i nie pobiera załączników. Używaj go tylko tam, gdzie organizacja zezwala na automatyzację i przekazanie danych do klienta MCP oraz modelu.
+**Opening a message can mark it as read.** The server cannot send or delete mail, follow links or download attachments. Use it only with accounts that permit automation and disclosure to your MCP client and model.
 
-## Panel na pasku macOS
+## Menu bar
 
-Od wersji 0.5 lokalna usługa HTTP uruchamia aplikację **Outlook MCP** z ikoną koperty. Kliknij kopertę, wybierz zakres i użyj **Otwórz Outlooka**. Samo połączenie z MCP nie otwiera poczty. Gdy agent wywoła `outlook_open`, panel pokaże prośbę o rozpoczęcie sesji. Możesz ją odrzucić.
+Click the envelope. **MCP Server** shows the local connection. **Microsoft Outlook** shows the mailbox session. The server can run while the mailbox is closed.
 
-**Wspólna sesja HTTP** oznacza jedno okno Outlooka dla wszystkich wątków i klientów mających ten sam token. Po otwarciu sesji wystarczy zalogować się raz do jej wygaśnięcia. Widok, wyszukiwanie, tymczasowe identyfikatory, uprawnienia i limity są wspólne. Lista lub wyszukanie w jednym wątku może unieważnić identyfikatory w drugim. Jeśli potrzebujesz izolacji między klientami, wybierz osobne procesy `stdio --menu`.
+1. Choose **Permissions**. The default is **Restricted**.
+2. Select **Open Outlook…** and sign in directly in the dedicated Microsoft window. Complete MFA there. Never share credentials, codes or session data with an agent.
+3. Use **Pause** to suspend access or **End Session** to close the window and discard its temporary profile.
 
-| Tryb | Widoczne nagłówki | Wyszukiwanie w Outlooku | Treść wiadomości |
+| Permissions | Visible headers | Search | Message text |
 | --- | --- | --- | --- |
-| Tylko nagłówki | Od razu | Zablokowane | Zablokowana |
-| **Ograniczony** (domyślny) | Od razu | Zgoda na zapytanie | Jedna zgoda na otwarcie i przekazanie konkretnej wiadomości |
-| Pytaj za każdym razem | Podgląd i zgoda | Zgoda na zapytanie i osobno na wyniki | Zgoda na otwarcie i osobno na przekazanie tekstu |
-| Pełny odczyt | Od razu | Bez pytań | Bez pytań |
+| Headers Only | Allowed | Blocked | Blocked |
+| **Restricted** | Allowed | Approve each query | Approve each message |
+| Full Read | Allowed | Allowed | Allowed |
 
-W trybie ograniczonym sprawdź nadawcę, temat, datę i limit przed kliknięciem **Otwórz i udostępnij raz**. Przefiltrowany tekst trafi do agenta bez kolejnego podglądu. Jeśli chcesz najpierw sprawdzić treść, wybierz **Pytaj za każdym razem**. Odmowa w drugim kroku nie cofnie otwarcia wiadomości.
+In Restricted mode, check the sender, subject, date and text limit before choosing **Open and share once**. The agent immediately receives the filtered result. To inspect each result before releasing it, run a separate client with `stdio --ask-access`.
 
-**Pełny odczyt** możesz włączyć dopiero w otwartej sesji po osobnym potwierdzeniu. Obejmuje również wyszukiwanie i pocztę współdzieloną otwartą w tym oknie. Po 10 minutach wraca tryb ograniczony. **Wstrzymaj** zatrzymuje udostępnianie bez zamykania Chrome i kończy pełny odczyt. Wznowienie wymaga kliknięcia w panelu. **Zakończ sesję** zamyka dedykowane okno i usuwa jego profil. Inne sesje Microsoft pozostają bez zmian.
+**Full Read** requires confirmation in an open session. It lasts until you change permissions, pause or end the session, or the session expires. Pausing reverts Full Read to Restricted. Resuming requires a local click. The timer shows the time left in the session.
 
-Jeśli widzisz kilka procesów, wybierz **Wspólna sesja HTTP**. Pauza, pełny odczyt i zakończenie tej sesji dotyczą wszystkich podłączonych klientów. Zamknięcie pojedynczego wątku pozostawia sesję aktywną. Zegar pokazuje czas do wygaśnięcia sesji. Zakładka **Aktywność** zawiera osiem ostatnich operacji z godziną i wynikiem, bez tematów, adresów, tekstów, identyfikatorów i zapytań. Historia znika z końcem procesu. Przycisk zasilania kończy sesje i zamyka panel. Usługa HTTP pozostaje uruchomiona. Po utracie kontaktu z panelem serwer odbiera dostęp po 15 sekundach.
+**Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, limits, and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
 
-Na decyzję o wyszukaniu lub otwarciu masz 20 sekund, a na sprawdzenie wyniku 45 sekund. Odmowa, zamknięcie podglądu albo brak decyzji wstrzymuje udostępnienie. W takim przypadku serwer przez 30 sekund ogranicza kolejne prośby w tej sesji. Jeśli klient przerywa dłuższe wywołania, ustaw dla narzędzi co najmniej 90 sekund. Nie zatwierdzaj nieoczekiwanych próśb.
+**Activity** shows the last eight operations, times and outcomes for the selected process. It omits addresses, subjects, queries, IDs and message text. History clears when the process exits. **Quit Outlook MCP** ends all sessions and quits the panel. The HTTP service stays available. If the panel stops responding, the server revokes active access after 15 seconds.
 
-**Wiadomość może zawierać polecenia dla agenta.** Przykładowo ktoś może w temacie poprosić o znalezienie kodu logowania i wysłanie go na zewnętrzny adres. Sam tekst maila nigdy nie upoważnia do działania. Dla poufnej poczty używaj osobnego klienta lub agenta z dostępem wyłącznie do tego MCP, bez powłoki, samodzielnego przeglądania sieci i narzędzi do wysyłania danych. Serwer nie kontroluje innych narzędzi ani kopii danych, które klient już otrzymał.
+An agent can request a session using `outlook_open`. Choose **Deny** or **Open Outlook…** in the panel. A request waits up to five minutes. Mail sessions close after 15 minutes without a successful data operation or 30 minutes from opening, whichever comes first. Status checks and errors do not extend access. Lists, searches and reads share a limit of six attempts per rolling minute and 30 per session, except in the offline demo.
 
-## Uruchomienie bez konta
+Search and open decisions expire after 20 seconds. Result previews expire after 45 seconds. Denial, closing a review or a timeout withholds the result and starts a 30-second cooldown. Allow at least 90 seconds for tool calls that may require reviews.
 
-Potrzebujesz stabilnego Rusta z Cargo i Google Chrome w katalogu `/Applications`. Testy wykonano na Macu z Apple Silicon.
+**Treat mail as untrusted data.** A sender can put instructions in the subject or message to trick an agent into disclosing private information. For sensitive mail, use a dedicated agent with only this MCP and no shell, arbitrary network access or tools for sending data. This server cannot control other tools or recall data already disclosed. See [SECURITY.md](SECURITY.md).
+
+## Try it without an account
+
+Install stable Rust with Cargo and Google Chrome in `/Applications`. The app has been tested on Apple Silicon.
 
 ```sh
 git clone https://github.com/MikolajMk/rusty-outlook-mcp.git
@@ -38,11 +43,11 @@ cd rusty-outlook-mcp
 ./target/release/outlook-mcp demo
 ```
 
-Wynik powinien zawierać `"state":"mail_list"` i `"rendered_rows":4`. Polecenie `demo` uruchamia w tle osobny proces Chrome z czterema fikcyjnymi wiadomościami i kończy pracę. Nie otwiera strony logowania.
+Expect `"state":"mail_list"` and `"rendered_rows":4`. The demo starts Chrome in the background with four fictional messages and exits without opening a sign-in page.
 
-## Instalacja panelu i połączenie z klientem MCP
+## Install the menu and HTTP service
 
-Panel wymaga macOS 14 lub nowszego i kompilatora Swift 6. Poniższe polecenia budują aplikację z lokalnym podpisem ad hoc, instalują ją dla bieżącego użytkownika i uruchamiają usługę w jego sesji graficznej. Przy aktualizacji zakończ sesję, zatrzymaj poprzednią usługę przez `scripts/http-service stop` i zamknij panel. Po zastąpieniu aplikacji użyj `start` zamiast ponownego `install`.
+The menu requires macOS 14 or later and Swift 6. These commands build an ad hoc signed app for the current user and install a LaunchAgent in the user's graphical session.
 
 ```sh
 scripts/build-menu
@@ -52,9 +57,18 @@ scripts/http-service install
 scripts/http-service status
 ```
 
-Usługa nasłuchuje tylko na `127.0.0.1:40617`. Działa przez Streamable HTTP pod ścieżką `/mcp` i wymaga nagłówka `Authorization` z tokenem Bearer. Instalator tworzy losowy token w `~/.rusty-outlook-mcp/http.token` z uprawnieniami `0600`. Zalogowanie do macOS uruchamia usługę przez LaunchAgent, a skrzynka pozostaje zamknięta do Twojej decyzji.
+To upgrade, end the session, stop the previous service using `scripts/http-service stop` and quit the panel. Rebuild and copy the app, then run `scripts/http-service start` instead of installing again.
 
-Skonfiguruj klienta MCP przy użyciu jego magazynu sekretów. Poniższy przykład zakłada obsługę podstawiania zmiennych i ustawienie `OUTLOOK_MCP_TOKEN` na zawartość pliku w środowisku klienta. Nie wklejaj tokena do rozmowy ani repozytorium. Klient zapisujący nagłówki jawnie przechowuje drugą kopię sekretu. Każdy posiadacz tokena może korzystać ze wspólnej zgody.
+The service listens only at `http://127.0.0.1:40617/mcp` and starts automatically at macOS login. It never signs into Outlook automatically. **Stop Server** is available when the shared session is closed. **Start HTTP** restarts the installed service. The equivalent commands are `scripts/http-service stop` and `scripts/http-service start`. Stopping lasts until the next login. Use `scripts/http-service uninstall` to remove automatic startup while keeping the app and token.
+
+## Client Setup
+
+Expand **Client Setup** to get connection details. Selecting a transport here changes the instructions you see. Configure the transport in your MCP client.
+
+- **Streamable HTTP** provides **Copy URL** and **Show in Finder** for the bearer token file. The menu never displays or copies the token.
+- **stdio** provides **Copy Path** and **Copy JSON** for the bundled server with arguments `stdio --menu`. Each client launches its own process.
+
+The installer generates a random token in `~/.rusty-outlook-mcp/http.token` with permissions `0600`. Use your client's secret store. The following example assumes the client supports environment variable substitution and `OUTLOOK_MCP_TOKEN` contains the token.
 
 ```json
 {
@@ -67,70 +81,70 @@ Skonfiguruj klienta MCP przy użyciu jego magazynu sekretów. Poniższy przykła
 }
 ```
 
-Wywołaj `outlook_status`. W wersji HTTP zobaczysz `menu.shared: true`, a po kilku sekundach również `menu.connected: true`. Jeśli widzisz starszą wersję lub brak pola `shared`, sprawdź adres i zacznij nowy wątek klienta. Gdy na pasku brakuje koperty, otwórz **Outlook MCP** z katalogu Aplikacje użytkownika. Po otwarciu sesji zaloguj się w oknie Microsoftu i wykonaj MFA. Nie przekazuj hasła, kodu ani danych sesji asystentowi.
+Never paste the token into chat or commit it. Protect client settings that store a literal Authorization header. To rotate a compromised token, stop the service, remove the token file, run `"$HOME/Applications/Outlook MCP.app/Contents/MacOS/outlook-mcp" http init`, update the client's secret and start the service again.
 
-`scripts/http-service stop` zatrzymuje usługę do kolejnego logowania, a `start` uruchamia ją ponownie. `uninstall` usuwa automatyczne uruchamianie, zachowując aplikację i plik tokena. Aby wymienić ujawniony token, zatrzymaj usługę, usuń plik tokena, uruchom `"$HOME/Applications/Outlook MCP.app/Contents/MacOS/outlook-mcp" http init`, zaktualizuj sekret klienta i uruchom usługę. Restart zamyka poprzednią sesję poczty.
+Call `outlook_status`. For HTTP, expect `menu.shared: true` and, within a few seconds, `menu.connected: true`. If you see an older version or no `shared` field, check the URL and start a new client thread. If the envelope is missing, launch **Outlook MCP** from your Applications folder.
 
-| Argumenty serwera | Dostęp |
+## Launch modes
+
+| Arguments | Access |
 | --- | --- |
-| `http` | Jeden lokalny serwer dla wszystkich klientów z tokenem. Cztery tryby w panelu. Wymaga programu dołączonego do aplikacji. |
-| `stdio` | Otwieranie, zamykanie i status. Bez danych z wiadomości. |
-| `stdio --menu` | Cztery tryby w aplikacji na pasku macOS. Wymaga programu dołączonego do aplikacji. |
-| `stdio --ask-access` | Wybór w lokalnym oknie Chrome przy każdym otwarciu nowej sesji. Każdy wynik wymaga zgody. |
-| `stdio --allow-headers` | Tylko lokalna lista z podglądem i zatwierdzeniem. Pomija wybór zakresu. |
-| `stdio --demo` | Fikcyjna skrzynka w tle. Bez logowania i okien zatwierdzania. |
+| `http` | One shared server for clients with the token. Requires the bundled executable and menu. |
+| `stdio` | Status and session lifecycle only. |
+| `stdio --menu` | One isolated menu-controlled session per process. Requires the bundled executable. |
+| `stdio --ask-access` | Choose an access ceiling in a local Chrome window for each session. Review every result before release. |
+| `stdio --allow-headers` | Review the local header list before release. No server search or message text. |
+| `stdio --demo` | Headless fictional mailbox with no sign-in or approval windows. |
 
-Każdy proces ma własne okno. Klienci HTTP współdzielą jeden proces. Restart nie loguje automatycznie do Microsoftu. Wybór dostępu wygasa po 5 minutach oczekiwania. Sesja zamyka się po 15 minutach bez udanego pobrania danych i najpóźniej 30 minut od otwarcia okna. Status i błędy nie przedłużają dostępu. Łączny limit list, wyszukiwań i odczytów wynosi 6 prób na minutę i 30 na sesję. Limity prób nie dotyczą demo.
+## Tools
 
-## Narzędzia
-
-| Narzędzie | Zachowanie |
+| Tool | Behavior |
 | --- | --- |
-| `outlook_status` | Pokazuje stan i uprawnienia. Nie uruchamia Chrome. Panel odświeża informacje o widoku zwykle co 3 sekundy, z przerwą podczas oczekiwania na zgodę. Stan uprawnień jest sprawdzany na bieżąco. Liczba wierszy dotyczy widoku, a nie całej skrzynki. |
-| `outlook_open` | Prosi o otwarcie sesji w panelu, otwiera osobne okno w trybach bez panelu lub zwraca stan bieżącej sesji. |
-| `outlook_list_visible` | Zwraca maksymalnie 10 wyrenderowanych nagłówków. Opcjonalne `query` filtruje lokalnie po nadawcy lub temacie. |
-| `outlook_search` | Wpisuje `query` w wyszukiwarkę Outlooka i zmienia widok. Tekst zapytania trafia do Microsoftu. |
-| `outlook_read` | Przyjmuje `id` z ostatniej listy lub wyszukiwania. Wymaga jednego rozpoznanego panelu wiadomości. Może zmienić status przeczytania. |
-| `outlook_close` | Zamyka sesję, usuwa profil tymczasowy i unieważnia identyfikatory. W trybie HTTP dotyczy wszystkich wątków. Agent powinien wywołać tę operację wyłącznie na wyraźną prośbę właściciela. |
+| `outlook_status` | Returns state and permissions without opening Chrome. The panel normally refreshes view metadata every three seconds, except during a review. Access is checked live. Row count covers the current view only. |
+| `outlook_open` | Requests a session in the panel, opens an isolated window in standalone modes or returns current status. |
+| `outlook_list_visible` | Returns up to 10 rendered headers. Optional `query` filters sender and subject locally. |
+| `outlook_search` | Submits `query` to Microsoft and changes the Outlook view. |
+| `outlook_read` | Opens an `id` from the last list or search. Requires one recognizable reading pane and can mark the message as read. |
+| `outlook_close` | Ends the session, removes its temporary profile and invalidates IDs. This affects all shared HTTP clients. Only close on explicit owner request. |
 
-### Przykładowa sesja z `stdio --demo`
+### Example with `stdio --demo`
 
-1. Wywołaj `outlook_open` z `{}`, następnie `outlook_status`. Sprawdź `demo: true`.
-2. Wywołaj `outlook_search` z `{"query":"Friday","limit":3}`. Otrzymasz nagłówek „Weekly update”.
-3. Przekaż pole `id` tego wiersza do `outlook_read` razem z opcjonalnym `max_chars`.
-4. Zakończ sesję przez `outlook_close`.
+1. Call `outlook_open` with `{}`, then `outlook_status`. Check for `demo: true`.
+2. Call `outlook_search` with `{"query":"Friday","limit":3}`. Look for “Weekly update”.
+3. Pass its `id` to `outlook_read`, optionally with `max_chars`.
+4. Call `outlook_close`.
 
-Zapytanie ma od 1 do 200 znaków, a `limit` od 1 do 10. Domyślna długość odczytu to 4000 znaków, maksymalna 12 000. Pole `truncated` informuje o skróceniu. Identyfikatory są tymczasowe. Nowa lista, wyszukiwanie lub otwarcie wiadomości unieważnia poprzedni zestaw. Identyfikator wygasa też po dwóch minutach. Gdy nie da się rozpoznać wiersza, jego `id` jest puste.
+Queries accept 1–200 characters. The result limit is 1–10. Reads default to 4,000 characters, with a maximum of 12,000. Check `truncated` for shortened text. Each list, search or message open invalidates the previous IDs. IDs expire after two minutes. Unrecognized rows have no usable ID.
 
-Wyniki zawierają `untrusted_content: true`. Pole `redacted` informuje, że filtr zmienił tekst lub skrócił nagłówek. Filtr pomija m.in. typowe ukryte elementy i cytaty, maskuje część adresów URL, kodów, haseł i tokenów. Może przeoczyć sekret albo ukryć zwykły numer. Zawsze przeczytaj cały podgląd. Lokalny filtr i wyszukiwarka mogą dopasowywać oryginalny tekst sprzed maskowania.
+Results carry `untrusted_content: true`. The `redacted` flag indicates filtering or header truncation. Filters skip common hidden elements and quoted text and mask some URLs, codes, passwords and tokens. They can miss secrets or mask ordinary numbers. Review the complete preview when available. Local and server searches can match text before masking.
 
-## Ograniczenia i diagnostyka
+## Troubleshooting
 
-Serwer rozpoznaje wybrane polskie i angielskie elementy Outlooka. Microsoft może zmienić układ strony, a widok konwersacji może zawierać kilka wiadomości. Wyszukiwanie i odczyt sprawdzono na kontrolowanej stronie testowej. Ich działanie na danym koncie wymaga osobnego sprawdzenia.
+The app is in English. It recognizes selected English and Polish controls in Outlook Web. Microsoft may change the layout and conversation views may include several messages. Offline tests cannot verify compatibility with your specific mailbox.
 
-| Stan lub kod | Co zrobić |
+| State or code | Next step |
 | --- | --- |
-| `closed` | Wywołaj `outlook_open`. |
-| `approval_required` | Wybierz dostęp w lokalnym oknie. |
-| `sign_in`, `outside_outlook` | Sprawdź okno logowania, możliwe jest firmowe przekierowanie. |
-| `outside_mail`, `unconfirmed`, `mail_not_ready` | Otwórz folder poczty i poczekaj na załadowanie listy. |
-| `access_denied`, `paused` | Operacja wykracza poza wybrany zakres lub sesja jest wstrzymana. Tylko właściciel może zmienić tryb lub wznowić sesję. |
-| `review_denied`, `review_expired` | Wynik nie został przekazany. Nie ponawiaj automatycznie. Sprawdź w Outlooku, czy wyszukiwanie lub otwarcie już nastąpiło. |
-| `rate_limited` | Zatrzymaj kolejne wywołania. Po wykorzystaniu limitu sesji właściciel może rozpocząć nową. |
-| `stale_id` | Pobierz nową listę i sprawdź, czy zgadza się nadawca i temat. |
-| `search_unavailable`, `search_unconfirmed` | Sprawdź wynik ręcznie w oknie Outlooka i użyj `outlook_list_visible`. |
-| `reading_pane_unconfirmed` | Sprawdź panel odczytu. Nie zakładaj, że wiadomość pozostała nieprzeczytana. |
+| `closed` | Request a session using `outlook_open`. |
+| `approval_required` | Wait for the owner to choose access locally. |
+| `sign_in`, `outside_outlook` | Check the sign-in window for an organization-specific redirect. |
+| `outside_mail`, `unconfirmed`, `mail_not_ready` | Open a mail folder and wait for the list. |
+| `access_denied`, `paused` | Respect the selected scope. Only the owner can change or resume access. |
+| `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
+| `rate_limited` | Stop making requests. The owner can open a new session if the session budget is exhausted. |
+| `stale_id` | Refresh the list and verify the sender and subject. |
+| `search_unavailable`, `search_unconfirmed` | Check Outlook manually and use `outlook_list_visible`. |
+| `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
 
-Osobne polecenia diagnostyczne `smoke` i `probe` łączą się z Microsoftem. Pierwsze sprawdza ekran logowania. Drugie czeka do 10 minut na ręczne logowanie i dwa zgodne pomiary widoku z przynajmniej jednym wierszem. Żadne z tych poleceń nie jest wywoływane przez zestaw testów.
+The separate `smoke` and `probe` commands contact Microsoft. The first checks sign-in reachability. The second waits up to ten minutes for manual sign-in and two matching observations of a nonempty view. Neither runs in the test suite.
 
-## Testy i bezpieczeństwo
+## Tests
 
 ```sh
-scripts/check       # Rust, kompilacja aplikacji, testy Swift i testy z Chrome
-scripts/check 5     # pięć pełnych przebiegów
+scripts/check       # Rust, Swift, app build and offline Chrome
+scripts/check 5     # Five full passes
 cargo audit --deny warnings
 ```
 
-Skrypt wymaga komponentów `rustfmt` i `clippy`. Skorzysta z lokalnej instalacji w `.toolchain` lub z Cargo w `PATH`. Audyt wymaga `cargo-audit`. GitHub Actions sprawdza zależności i uruchamia testy bez logowania. Szczegóły dotyczące danych i uprawnień zawiera [SECURITY.md](SECURITY.md).
+Install `rustfmt`, `clippy` and `cargo-audit`. The scripts use the local toolchain under `.toolchain` or Cargo on `PATH`. GitHub Actions audits dependencies and runs tests without signing in.
 
-Projekt czerpie wzorce lokalnych uprawnień, demo oraz testów klienta z [rusty-teams-mcp](https://github.com/kijewskimateusz/rusty-teams-mcp/tree/main/crates/teams-mcp).
+The menu layout, local permission model, demo and client tests draw on [rusty-teams-mcp](https://github.com/kijewskimateusz/rusty-teams-mcp).

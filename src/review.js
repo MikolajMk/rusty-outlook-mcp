@@ -16,7 +16,7 @@ function render(payload) {
   };
   const header = h => {
     const card = node(get('preview'), 'article');
-    for (const [label, value] of [['Nadawca',h.sender],['Temat',h.subject],['Data',h.date]]) {
+    for (const [label, value] of [['From',h.sender],['Subject',h.subject],['Date',h.date]]) {
       node(card, 'b', label);
       node(card, 'pre', value ?? '—');
     }
@@ -27,39 +27,39 @@ function render(payload) {
     get('allow').textContent = allow;
   };
   if (review.kind === 'search') {
-    describe('Wysłać to zapytanie do Outlooka?',
-      payload.single ? 'Microsoft może zapisać zapytanie w historii. Agent od razu otrzyma nagłówki wyników.' :
-        'Microsoft otrzyma poniższy tekst i może zapisać go w historii. Wyniki sprawdzisz przed udostępnieniem agentowi.',
-      'Wyszukaj raz');
-    entry('Zapytanie', review.query);
+    describe('Search Outlook?',
+      payload.single ? 'Microsoft may save this query. The agent gets matching headers immediately.' :
+        'Microsoft may save this query. You’ll review the results before sharing.',
+      'Search once');
+    entry('Query', review.query);
     entry('Limit', String(review.limit));
   } else if (review.kind === 'open') {
-    if (payload.single) describe('Udostępnić tę wiadomość agentowi?',
-      'Outlook może oznaczyć ją jako przeczytaną. Po otwarciu agent od razu otrzyma przefiltrowany tekst do wskazanego limitu.',
-      'Otwórz i udostępnij raz');
-    else describe('Otworzyć tę wiadomość?',
-      'Outlook może oznaczyć ją jako przeczytaną. Przed przekazaniem tekstu agentowi zobaczysz osobny podgląd.',
-      'Otwórz raz');
+    if (payload.single) describe('Share this message?',
+      'The agent gets the filtered text immediately. Outlook may mark the message as read.',
+      'Open and share once');
+    else describe('Open this message?',
+      'Outlook may mark it as read. You’ll review the text before sharing.',
+      'Open once');
     header(review.header);
-    entry('Limit', review.max_chars + ' znaków');
+    entry('Limit', review.max_chars + ' characters');
   } else if (review.kind === 'share') {
     const result = review.result;
     const body = result.message;
-    describe(body ? 'Przekazać ten tekst agentowi?' : 'Przekazać te nagłówki agentowi?',
-      'Klient MCP może zapisać te dane i wysłać je do modelu AI. Sprawdź całą zawartość przewijanego pola.',
-      'Udostępnij raz');
-    if (review.filter !== null) entry('Filtr', review.filter);
+    describe(body ? 'Share this text?' : 'Share these headers?',
+      'The MCP client can save this data and send it to the AI model.',
+      'Share once');
+    if (review.filter !== null) entry('Filter', review.filter);
     if (body) {
       const card = node(get('preview'), 'article');
       card.className = 'message';
       node(card, 'pre', body.text);
-      if (body.truncated) entry('Zakres', 'Skrócony tekst');
+      if (body.truncated) entry('Scope', 'Truncated text');
     } else {
       for (const row of result.headers) header(row);
-      if (!result.headers.length) entry('Wynik', 'Brak nagłówków');
-      if (result.more_rendered) entry('Zakres', 'Fragment listy');
+      if (!result.headers.length) entry('Results', 'No headers');
+      if (result.more_rendered) entry('Scope', 'Partial list');
     }
-    if (result.redacted) get('warning').prepend('Filtr zmienił część tekstu. ');
+    if (result.redacted) get('warning').prepend('Some text was filtered. ');
   } else return false;
   globalThis.outlookDecision = 'waiting';
   for (const id of ['allow','deny']) {

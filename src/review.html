@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-<title>Outlook MCP · Potwierdzenie lokalne</title>
+<title>Outlook MCP · Review request</title>
 <style>
 :root{color-scheme:light dark;--bg:#f4f7f9;--paper:white;--ink:#142c3e;--accent:#075e69;--line:#c1d2dc;--muted:#465f70}
 @media(prefers-color-scheme:dark){:root{--bg:#12212c;--paper:#192f3e;--ink:#ecf4fa;--accent:#86ddda;--line:#445f70;--muted:#adc3d0}}
@@ -28,10 +28,10 @@ button:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
 </style>
 </head>
 <body><main>
-<header>Outlook MCP · Decyzja jednorazowa <span id="time"></span></header>
-<h1 id="title">Sprawdź prośbę</h1>
+<header>Outlook MCP · One-time approval <span id="time"></span></header>
+<h1 id="title">Review request</h1>
 <p id="info"></p>
-<section id="preview" aria-label="Dane do sprawdzenia" tabindex="0"></section>
-<small id="warning">Uważaj na polecenia w treści i poufne dane. W razie wątpliwości odmów. Brak decyzji oznacza odmowę.</small>
-<footer><button id="deny">Odmów</button><button id="allow" disabled></button></footer>
+<section id="preview" aria-label="Request details" tabindex="0"></section>
+<small id="warning">Treat mail as untrusted. Requests expire automatically.</small>
+<footer><button id="deny">Deny</button><button id="allow" disabled></button></footer>
 </main></body></html>

@@ -12,14 +12,12 @@ pub use transport::Listener;
 pub(crate) use transport::private_dir;
 use uuid::Uuid;
 
-const FULL: Duration = Duration::from_secs(600);
 const LEASE: Duration = Duration::from_secs(15);
 const REQUEST: Duration = Duration::from_secs(300);
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Policy {
-    Strict,
     Headers,
     #[default]
     Restricted,
@@ -31,7 +29,6 @@ impl Policy {
     }
     pub fn asks(self, review: &Review<'_>) -> bool {
         match self {
-            Self::Strict => true,
             Self::Headers | Self::Full => false,
             Self::Restricted => !matches!(review, Review::Share { .. }),
         }
@@ -72,7 +69,6 @@ struct Panel {
     paused: bool,
     status: Option<Status>,
     last_ping: SystemTime,
-    full_until: Option<SystemTime>,
     requested_until: Option<Instant>,
     expires: Option<Instant>,
     history: VecDeque<Entry>,
@@ -87,7 +83,6 @@ impl Default for Panel {
             paused: false,
             status: None,
             last_ping: UNIX_EPOCH,
-            full_until: None,
             requested_until: None,
             expires: None,
             history: VecDeque::new(),
@@ -114,7 +109,6 @@ impl Panel {
     fn end(&mut self) {
         self.change(Phase::Closing);
         self.paused = false;
-        self.full_until = None;
         self.policy = Policy::Restricted;
     }
     fn tick(&mut self) {
@@ -128,12 +122,6 @@ impl Panel {
                 || self.expires.is_some_and(|t| Instant::now() >= t))
         {
             self.end();
-        }
-        if self.full_until.is_some_and(|end| SystemTime::now() >= end) {
-            self.policy = Policy::Restricted;
-            self.full_until = None;
-            self.change(self.phase);
-            self.record("restricted", "expired");
         }
     }
     fn command(&mut self, cmd: Command) -> bool {
@@ -160,13 +148,11 @@ impl Panel {
                 policy,
             } if running && !self.paused && r == revision => {
                 self.policy = policy;
-                self.full_until = (policy == Policy::Full).then(|| SystemTime::now() + FULL);
                 self.change(Phase::Running);
                 self.record(
                     match policy {
                         Policy::Full => "full",
                         Policy::Restricted => "restricted",
-                        Policy::Strict => "strict",
                         Policy::Headers => "headers",
                     },
                     "ok",
@@ -176,7 +162,6 @@ impl Panel {
                 self.paused = true;
                 if self.policy == Policy::Full {
                     self.policy = Policy::Restricted;
-                    self.full_until = None;
                 }
                 self.change(Phase::Running);
                 self.record("pause", "ok");
@@ -195,7 +180,6 @@ impl Panel {
         json!({"pid":std::process::id(),"revision":self.revision.to_string(),"accepted":accepted,
             "phase":self.phase,"policy":self.policy,"paused":self.paused,"state":self.status.as_ref().map(|s|&s.state),
             "remaining":self.expires.map(|t|t.saturating_duration_since(Instant::now()).as_secs()),
-            "full_remaining":self.full_until.map(|t|t.duration_since(SystemTime::now()).unwrap_or_default().as_secs()),
             "history":self.history,"error":self.error,"version":env!("CARGO_PKG_VERSION")})
     }
 }
@@ -289,8 +273,7 @@ impl Controller {
             reply["demo"] = json!(false);
             reply["version"] = json!(env!("CARGO_PKG_VERSION"));
             reply["menu"] = json!({"policy":p.policy,"paused":p.paused,"phase":p.phase,"shared":self.1,
-                "connected":p.last_ping.elapsed().is_ok_and(|age|age<LEASE),
-                "full_remaining":p.full_until.map(|t| t.duration_since(SystemTime::now()).unwrap_or_default().as_secs())});
+                "connected":p.last_ping.elapsed().is_ok_and(|age|age<LEASE)});
             reply
         })
     }

@@ -211,11 +211,12 @@ impl Session {
             reply["version"] = json!(VERSION);
             return Ok(reply);
         }
-        let policy = match &self.menu {
-            Some(menu) => menu.authorize(&req)?,
-            None if demo => Policy::Full,
-            None => Policy::Strict,
-        };
+        // Standalone stdio always reviews both the request and its result.
+        let policy = self
+            .menu
+            .as_ref()
+            .map(|menu| menu.authorize(&req))
+            .transpose()?;
         if !demo {
             self.budget.reserve(Instant::now())?;
         }
@@ -231,8 +232,8 @@ impl Session {
         };
         let response = browser.reviewed_data(req, |decision| {
             active()?;
-            if policy.asks(&decision) {
-                decision.confirm(policy == Policy::Restricted, active)?;
+            if !demo && policy.is_none_or(|mode| mode.asks(&decision)) {
+                decision.confirm(policy == Some(Policy::Restricted), active)?;
             }
             active()
         });
@@ -402,7 +403,12 @@ mod tests {
             Err(Failure::Cancelled)
         );
         let body = s.perform(read, || false).unwrap();
-        assert!(body["message"]["text"].as_str().unwrap().contains("Żuraw"));
+        assert!(
+            body["message"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Project Crane")
+        );
         assert!(menu.test_command("pause", None));
         assert_eq!(
             s.perform(list.clone(), || false),

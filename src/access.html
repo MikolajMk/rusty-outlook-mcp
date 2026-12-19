@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="pl">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
-<title>Outlook MCP · Dostęp lokalny</title>
+<title>Outlook MCP · Local access</title>
 <style>
 :root { color-scheme: light dark; --ink:#142c3e; --muted:#465f70; --bg:#f4f7f9; --surface:white; --line:#ccd8df; --accent:#075e69; }
 @media(prefers-color-scheme:dark) { :root { --ink:#ecf4fa; --muted:#adc3d0; --bg:#12212c; --surface:#192f3e; --line:#445f70; --accent:#86ddda; } }
@@ -23,13 +23,13 @@ span{display:block;font-size:14px}small{display:block;margin:20px 0}
 </head>
 <body>
 <main>
-<header><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m3 7 9 6 9-6"/></svg> Outlook MCP · Sesja lokalna</header>
-<h1>O co asystent może prosić?</h1>
-<p>Po wyborze otworzy się Outlook. Każde wyszukanie i otwarcie maila wymaga Twojej zgody. Nagłówki i treść zobaczysz w osobnym oknie przed przekazaniem ich asystentowi.</p>
-<button class="choice" id="status"><strong>Tylko stan skrzynki</strong><span>Widoczność listy i liczba wierszy. Bez tematów i treści.</span></button>
-<button class="choice" id="headers"><strong>Nagłówki i wyszukiwanie</strong><span>Nadawcy, tematy i daty. Zapytania wysyłane do Outlooka.</span></button>
-<button class="choice" id="read"><strong>Nagłówki, wyszukiwanie i treść</strong><span>Otwarcie wiadomości może oznaczyć ją jako przeczytaną.</span></button>
-<small>Serwer nie wysyła ani nie usuwa poczty. Zamknięcie okna kończy dostęp. Korzystaj wyłącznie z konta, na którym wolno Ci udostępniać te dane.</small>
-<button id="cancel">Anuluj i zamknij</button>
+<header><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="m3 7 9 6 9-6"/></svg> Outlook MCP · Local session</header>
+<h1>Choose access</h1>
+<p>Review each search, message and result before sharing.</p>
+<button class="choice" id="status"><strong>Status only</strong><span>Mailbox state and visible row count</span></button>
+<button class="choice" id="headers"><strong>Headers and search</strong><span>Sender, subject and date</span></button>
+<button class="choice" id="read"><strong>Read and search</strong><span>Opening mail may mark it as read.</span></button>
+<small>Read only. Close this window to end access.</small>
+<button id="cancel">Cancel</button>
 </main>
 </body></html>

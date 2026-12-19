@@ -3,5 +3,5 @@ set -eu
 cd "$(dirname "$0")/.."
 export MACOSX_DEPLOYMENT_TARGET=14.0
 mkdir -p target
-swiftc -target "$(uname -m)-apple-macosx14.0" -swift-version 6 -warnings-as-errors -parse-as-library macos/Control.swift macos/MenuModel.swift macos/Panel.swift macos/Tests/MenuTests.swift -o target/menu-tests
+swiftc -target "$(uname -m)-apple-macosx14.0" -swift-version 6 -warnings-as-errors -parse-as-library macos/Control.swift macos/ClientSetup.swift macos/MenuModel.swift macos/Panel.swift macos/Tests/MenuTests.swift -o target/menu-tests
 target/menu-tests "$@"

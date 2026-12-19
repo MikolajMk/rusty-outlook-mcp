@@ -44,13 +44,12 @@ final class MenuBar: NSObject, NSApplicationDelegate {
         icon?.isTemplate = true
         item.button?.image = icon
         if icon == nil { item.button?.title = "MCP" }
-        item.button?.toolTip = "Outlook MCP · " + (model.current?.status ?? "Czekam na klienta")
+        item.button?.toolTip = "Outlook MCP · " + (model.current?.status ?? "No connection")
         prompted.formIntersection(pending.map(\.revision))
         if !popover.isShown, !closing, NSApp.modalWindow == nil,
            let peer = pending.first(where: { !prompted.contains($0.revision) }) {
             prompted.insert(peer.revision)
             if model.selected != peer.pid { model.follow(peer.pid) }
-            model.history = false
             toggle()
         }
     }
@@ -58,6 +57,7 @@ final class MenuBar: NSObject, NSApplicationDelegate {
     @objc private func toggle() {
         guard let button = item.button else { return }
         if popover.isShown { popover.performClose(nil); return }
+        model.showDashboard()
         NSApp.activate()
         if let view = popover.contentViewController?.view { popover.contentSize = view.fittingSize }
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)

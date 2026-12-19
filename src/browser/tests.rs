@@ -81,6 +81,20 @@ fn only_exact_mail_origins_are_allowed() {
 fn owner_access_requires_a_real_local_event() {
     let mut b = Browser::blank(true, true).unwrap();
     b.prepare_access().unwrap();
+    let access = b.evaluate(
+        "function(){return [document.documentElement.lang,document.querySelector('h1').textContent,...Array.from(document.querySelectorAll('strong'),e=>e.textContent)]}",
+        Value::Null,
+    ).unwrap();
+    assert_eq!(
+        access,
+        json!([
+            "en",
+            "Choose access",
+            "Status only",
+            "Headers and search",
+            "Read and search"
+        ])
+    );
     assert_eq!(b.choice(), Ok(None));
     b.evaluate(
         "function(){document.getElementById('read').click();return true;}",
@@ -345,4 +359,27 @@ fn changed_or_ambiguous_panes_never_reach_the_agent() {
             Err(Failure::ReadingPaneUnconfirmed)
         );
     }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn english_interface_still_recognizes_polish_outlook_controls() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.evaluate(
+        r#"function() {
+        const input = document.querySelector('input');
+        input.removeAttribute('id');
+        input.setAttribute('aria-label', 'Szukaj w poczcie');
+        const list = document.querySelector('[role=listbox]');
+        list.setAttribute('aria-label', 'Lista wiadomości');
+        list.replaceChildren();
+        return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    let status = b.status().unwrap();
+    assert_eq!(status.state, State::MailList);
+    assert!(status.list && status.search);
+    assert_eq!(status.rendered_rows, 0);
 }

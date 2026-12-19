@@ -77,14 +77,38 @@ fn paused_and_expired_grants_never_restore_full_access() {
     owner(&c, "resume", None);
     assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
     owner(&c, "select", Some(Policy::Full));
-    c.with(|p| p.full_until = Some(UNIX_EPOCH));
-    assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
+    assert_eq!(c.authorize(&read()), Ok(Policy::Full));
     c.with(|p| p.last_ping = SystemTime::now() - LEASE);
     assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
     assert_eq!(c.phase(), Phase::Closing);
     assert_eq!(c.handle(Command::Status)["phase"], "closing");
     c.closed(None);
     assert_eq!(c.phase(), Phase::Closed);
+}
+
+#[test]
+fn full_read_uses_the_session_deadline_and_cannot_survive_a_new_session() {
+    let c = running(Policy::Headers);
+    let deadline = c.with(|p| p.expires.unwrap());
+    let full = owner(&c, "select", Some(Policy::Full));
+    assert_eq!(full["policy"], "full");
+    assert!(full.get("full_remaining").is_none());
+    assert!(c.status()["menu"].get("full_remaining").is_none());
+    assert_eq!(c.with(|p| p.expires), Some(deadline));
+    assert!(deadline > Instant::now() + Duration::from_secs(600));
+    assert_eq!(c.authorize(&read()), Ok(Policy::Full));
+    c.with(|p| p.expires = Some(Instant::now()));
+    assert_eq!(c.authorize(&read()), Err(Failure::AccessDenied));
+    assert_eq!(c.phase(), Phase::Closing);
+    c.closed(None);
+    assert_eq!(c.status()["menu"]["policy"], "restricted");
+    assert_eq!(owner(&c, "start", Some(Policy::Full))["accepted"], false);
+    assert!(
+        serde_json::from_value::<Command>(json!({
+            "action":"start", "revision":c.revision().to_string(), "policy":"strict"
+        }))
+        .is_err()
+    );
 }
 
 #[test]
@@ -114,10 +138,6 @@ fn mode_matrix_uses_only_the_required_reviews_on_fictional_messages() {
     use crate::{browser::Browser, policy::Mode};
     let mut browser = Browser::start(Mode::Demo, true).unwrap();
     for (policy, expected) in [
-        (
-            Policy::Strict,
-            vec!["share", "search", "share", "open", "share"],
-        ),
         (Policy::Restricted, vec!["search", "open"]),
         (Policy::Full, vec![]),
         (Policy::Headers, vec![]),

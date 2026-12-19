@@ -17,8 +17,8 @@ fn restricted_read_makes_immediate_release_explicit() {
     .display(true, true)
     .unwrap();
     let details=w.evaluate("function(){return [document.querySelector('#info').textContent, document.querySelector('#allow').textContent,document.querySelector('#preview').textContent]}",Value::Null).unwrap();
-    assert!(details[0].as_str().unwrap().contains("od razu"));
-    assert_eq!(details[1], "Otwórz i udostępnij raz");
+    assert!(details[0].as_str().unwrap().contains("immediately"));
+    assert_eq!(details[1], "Open and share once");
     assert!(details[2].as_str().unwrap().contains("Weekly"));
     assert!(details[2].as_str().unwrap().contains("240"));
 }
@@ -59,6 +59,14 @@ fn preview_is_inert_and_only_one_decision_can_be_consumed() {
     }
     .display(true, false)
     .unwrap();
+    let labels = w.evaluate(
+        "function(){return [document.documentElement.lang,document.querySelector('#title').textContent,document.querySelector('#deny').textContent,document.querySelector('#allow').textContent]}",
+        Value::Null
+    ).unwrap();
+    assert_eq!(
+        labels,
+        json!(["en", "Search Outlook?", "Deny", "Search once"])
+    );
     let shown = w
         .evaluate(
             r#"function() {
