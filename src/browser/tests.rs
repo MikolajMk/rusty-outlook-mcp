@@ -450,11 +450,29 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
     assert!(b.mail_ready);
     if gui {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        assert!(b.chrome.minimized());
+        assert!(b.chrome.minimized().unwrap());
     }
     let page = b.headers("list", 1, None).unwrap();
     assert_eq!(page["headers"][0]["subject"], "Project Crane");
-    let search = b.headers("search", 1, Some("Friday".into())).unwrap();
+    let search = b
+        .reviewed_data(
+            Request::Search {
+                query: "Friday".into(),
+                limit: 1,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(search["headers"][0]["sender"], "Sam Example");
+    assert_eq!(search["redacted"], false);
+    if gui {
+        assert!(b.chrome.minimized().unwrap());
+        assert_eq!(
+            b.evaluate("function(){return document.hidden}", Value::Null)
+                .unwrap(),
+            true
+        );
+    }
     let id = search["headers"][0]["id"].as_str().unwrap().to_string();
     let body = b
         .data(Request::Read {
@@ -464,11 +482,14 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
         .unwrap();
     assert!(body["message"]["text"].as_str().unwrap().contains("Friday"));
     if gui {
-        assert!(b.chrome.minimized());
+        assert!(b.chrome.minimized().unwrap());
         b.chrome.set_minimized(false).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(650));
         b.follow_login(&State::MailList);
-        assert!(!b.chrome.minimized(), "respect a manually restored window");
+        assert!(
+            !b.chrome.minimized().unwrap(),
+            "respect a manually restored window"
+        );
         b.chrome.set_minimized(true).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(650));
     }
@@ -476,6 +497,106 @@ fn sign_in_minimizes_only_once_and_the_background_tab_remains_usable() {
     assert!(!b.mail_ready);
     if gui {
         std::thread::sleep(std::time::Duration::from_millis(650));
-        assert!(!b.chrome.minimized());
+        assert!(!b.chrome.minimized().unwrap());
     }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn nested_display_names_never_read_titles_previews_or_ambiguous_fields() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.evaluate(r#"function() {
+        const [nested, ambiguous, missing, explicit] = document.querySelectorAll('[role=option]');
+        nested.children[0].outerHTML =
+            '<div><button title="action">NOT_A_NAME</button><span hidden title="x">HIDDEN</span>' +
+            '<span title="private@example.invalid"><bdi>Ada Example</bdi></span></div>';
+        nested.querySelector('.TtcXM').textContent = '[EXT] Re: [test] PR #9';
+        nested.lastElementChild.title = 'preview';
+        ambiguous.children[0].outerHTML = '<div><span title="a">One</span><span title="b">Two</span></div>';
+        missing.children[0].outerHTML = '<div data-testid="preview"><span title="preview">PRIVATE</span></div>';
+        missing.querySelector('.TtcXM').textContent = 'Normal subject';
+        explicit.children[0].outerHTML = '<div><span data-testid="sender-name">Bob Example</span></div>';
+        return true;
+    }"#,Value::Null).unwrap();
+    let page = b.headers("list", 10, None).unwrap();
+    assert_eq!(page["headers"][0]["sender"], "Ada Example");
+    assert_eq!(page["headers"][1]["sender"], Value::Null);
+    assert_eq!(page["headers"][2]["sender"], Value::Null);
+    assert_eq!(page["headers"][3]["sender"], "Bob Example");
+    assert_eq!(page["redacted"], false);
+    for marker in [
+        "PRIVATE",
+        "NOT_A_NAME",
+        "HIDDEN",
+        "example.invalid",
+        "Private preview",
+    ] {
+        assert!(!page.to_string().contains(marker));
+    }
+    let filtered = b
+        .headers("list", 10, Some("Ada Example".to_owned()))
+        .unwrap();
+    assert_eq!(filtered["headers"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn virtualized_search_accepts_retained_rows_but_rejects_a_stale_heading() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.evaluate(
+        "function(){globalThis.oldRow=document.querySelector('[role=option]');return true}",
+        Value::Null,
+    )
+    .unwrap();
+    let page = b.headers("search", 10, Some("Ada".to_owned())).unwrap();
+    assert_eq!(page["headers"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        b.evaluate(
+            "function(){return globalThis.oldRow===document.querySelector('[role=option]')}",
+            Value::Null
+        )
+        .unwrap(),
+        true
+    );
+    b.chrome
+        .call(
+            "Runtime.evaluate",
+            json!({"expression":r#"document.querySelector('input').onkeydown=()=>{
+        document.querySelector('h2').textContent='All results';
+    }"#}),
+        )
+        .unwrap();
+    assert_eq!(
+        b.headers("search", 10, Some("Friday".to_owned())),
+        Err(Failure::SearchUnconfirmed)
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn confirms_localized_search_controls_without_headings_and_ignores_mail_lookalikes() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.chrome.call("Runtime.evaluate", json!({"expression":r#"
+        document.querySelector('input').onkeydown=e=>{
+          if (e.key !== 'Enter') return;
+          render(e.target.value);
+          document.querySelector('h2').textContent='Inbox';
+        };
+        document.querySelector('main').innerHTML='<div role="document"><h3>Search results</h3></div>';
+        "#})).unwrap();
+    assert_eq!(
+        b.headers("search", 10, Some("Ada".to_owned())),
+        Err(Failure::SearchUnconfirmed)
+    );
+    b.evaluate(
+        r#"function(){
+        const exit = document.createElement('button');
+        exit.setAttribute('aria-label','Zakończ wyszukiwanie');
+        exit.textContent='X';document.body.prepend(exit);return true;
+    }"#,
+        Value::Null,
+    )
+    .unwrap();
+    let page = b.headers("search", 10, Some("Friday".to_owned())).unwrap();
+    assert_eq!(page["headers"][0]["sender"], "Sam Example");
 }

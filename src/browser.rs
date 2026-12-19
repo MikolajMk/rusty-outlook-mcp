@@ -143,7 +143,10 @@ impl Failure {
                 "Go to Outlook Mail in the dedicated window and check outlook_status."
             }
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
-            Self::SearchUnavailable | Self::SearchUnconfirmed => {
+            Self::SearchUnconfirmed => {
+                "Search not verified. Restore Outlook from the Dock and exit search to return to the folder. Check the view before listing headers."
+            }
+            Self::SearchUnavailable => {
                 "Search not verified. Search manually in Outlook, then list the visible results."
             }
             Self::ReadingPaneUnconfirmed => {
@@ -352,6 +355,23 @@ impl Browser {
     }
 
     fn data(&mut self, request: Request) -> Result<Value> {
+        // macOS stops animation frames and viewport observers in a minimized
+        // tab. Only emulate focus for the authorized operation, never while
+        // polling, waiting for approval, signing in, or sitting idle.
+        if !self.mail_ready || !self.chrome.minimized().map_err(|_| Failure::TabChanged)? {
+            return self.extract(request);
+        }
+        self.chrome
+            .render_in_background(true)
+            .map_err(|_| Failure::TabChanged)?;
+        let result = self.extract(request);
+        self.chrome
+            .render_in_background(false)
+            .map_err(|_| Failure::TabChanged)?;
+        result
+    }
+
+    fn extract(&mut self, request: Request) -> Result<Value> {
         match request {
             Request::List { limit, query } => self.headers("list", limit, query),
             Request::Search { limit, query } => self.headers("search", limit, Some(query)),

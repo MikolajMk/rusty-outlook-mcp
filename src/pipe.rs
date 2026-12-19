@@ -198,14 +198,23 @@ impl Chrome {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub fn minimized(&mut self) -> bool {
-        self.call(
+    pub fn minimized(&mut self) -> io::Result<bool> {
+        if self.headless {
+            return Ok(false);
+        }
+        let window = self.call(
             "Browser.getWindowForTarget",
             json!({"targetId": self.target}),
-        )
-        .unwrap()["bounds"]["windowState"]
-            == "minimized"
+        )?;
+        Ok(window["bounds"]["windowState"] == "minimized")
+    }
+
+    pub fn render_in_background(&mut self, enabled: bool) -> io::Result<()> {
+        self.call(
+            "Emulation.setFocusEmulationEnabled",
+            json!({"enabled":enabled}),
+        )?;
+        Ok(())
     }
 
     pub(super) fn call(&mut self, method: &str, params: Value) -> io::Result<Value> {

@@ -123,7 +123,7 @@ Call `outlook_status`. For HTTP, expect `menu.shared: true` and, within a few se
 
 Queries accept 1–200 characters. The result limit is 1–10. Reads default to 4,000 characters, with a maximum of 12,000. Check `truncated` for shortened text. Each list, search or message open invalidates the previous IDs. IDs expire after two minutes. Unrecognized rows have no usable ID.
 
-Results carry `untrusted_content: true`. The `redacted` flag indicates filtering or header truncation. Filters skip common hidden elements and quoted text and mask some URLs, codes, passwords and tokens. They can miss secrets or mask ordinary numbers. Review the complete preview when available. Local and server searches can match text before masking.
+Results carry `untrusted_content: true`. The `redacted` flag indicates a masked value or a truncated header. Normalizing brackets and whitespace alone leaves it false. Sender names come from visible header text. Missing or ambiguous names are returned as `null`. Filters skip common hidden elements and quoted text and mask some URLs, codes, passwords and tokens. They can miss secrets or mask ordinary numbers. Review the complete preview when available. Local and server searches can match text before masking.
 
 ## Troubleshooting
 
@@ -139,7 +139,7 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
 | `rate_limited` | Wait for the rolling limit or cooldown to clear. Standalone stdio may require a new session. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
-| `search_unavailable`, `search_unconfirmed` | Check Outlook manually and use `outlook_list_visible`. |
+| `search_unavailable`, `search_unconfirmed` | Restore Outlook from the Dock. Exit search to return to the folder or verify results manually before listing headers. |
 | `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |
 
 The separate `smoke` and `probe` commands contact Microsoft. The first checks sign-in reachability. The second waits up to ten minutes for manual sign-in and two matching observations of a nonempty view. Neither runs in the test suite.

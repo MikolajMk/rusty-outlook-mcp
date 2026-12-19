@@ -15,11 +15,17 @@ const messages = [
 ];
 const list = document.querySelector('[role=listbox]');
 const pane = document.querySelector('main');
-function render(query) {
+function render(query, retained = new Map()) {
   list.replaceChildren();
   pane.replaceChildren();
   for (const [index, [sender,subject,date,text]] of messages.entries()) {
     if (![sender,subject,text].some(value => value.toLowerCase().includes(query.toLowerCase()))) continue;
+    const old = retained.get('private-demo-key-' + index);
+    if (old) {
+      old.setAttribute('aria-selected', 'false');
+      list.append(old);
+      continue;
+    }
     const row = document.createElement('div');
     row.setAttribute('role','option');
     row.dataset.convid = 'private-demo-key-' + index;
@@ -42,7 +48,23 @@ function render(query) {
 render('');
 document.querySelector('input').onkeydown = event => {
   if (event.key !== 'Enter') return;
-  document.querySelector('h2').textContent = 'Results';
-  render(event.target.value);
+  const query = event.target.value;
+  document.querySelector('h2').textContent = 'Top results';
+  const retained = new Map([...list.children].map(row => [row.dataset.convid, row]));
+  list.setAttribute('aria-busy', 'true');
+  const viewport = document.createElement('div');
+  viewport.textContent = 'Loading';
+  list.replaceChildren(viewport);
+  // A virtual list cannot materialize offscreen rows until layout resumes.
+  const observer = new IntersectionObserver(entries => {
+    if (!entries.some(entry => entry.isIntersecting)) return;
+    observer.disconnect();
+    requestAnimationFrame(() => {
+      if (!viewport.isConnected) return;
+      render(query, retained);
+      list.removeAttribute('aria-busy');
+    });
+  });
+  observer.observe(viewport);
 };
 </script></body></html>

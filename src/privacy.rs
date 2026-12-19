@@ -54,7 +54,7 @@ pub fn clean(raw: &str, limit: usize, multiline: bool) -> PlainText {
     let value = chars.by_ref().take(limit).collect();
     PlainText {
         value,
-        redacted: filtered != raw,
+        redacted: filtered != normalized,
         truncated: chars.next().is_some(),
     }
 }
@@ -88,6 +88,14 @@ mod tests {
         );
         assert_eq!(clean.value, "🚲ł !［img］([redacted]) ‹a›");
     }
+    #[test]
+    fn neutral_formatting_changes_are_not_secret_removal() {
+        let subject = clean("[EXT]\tRe: [Project] <PR #9>", 100, false);
+        assert_eq!(subject.value, "［EXT］ Re: ［Project］ ‹PR #9›");
+        assert!(!subject.redacted && !subject.truncated);
+        assert!(clean("[EXT] Code 123456", 100, false).redacted);
+    }
+
     #[test]
     fn everyday_text_is_preserved_and_counted_by_scalar() {
         let clean = clean("Żuraw 🍏\n16:00 w sali 123", 8, true);

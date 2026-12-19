@@ -70,10 +70,26 @@ async function inspect(request, demo) {
     return Array.from(text.trim()).slice(0, cap).join('') || null;
   };
   const key = row => row.dataset.convid || row.dataset.itemid;
+  const subjectSelector = '[data-testid=subject], .TtcXM';
+  const dateSelector = '[data-testid=date], .qq2gS';
+  const senderField = (row, subject) => {
+    const excluded = subjectSelector + ', ' + dateSelector + ', [data-testid*=preview i], ' +
+      '[data-testid*=snippet i], [role=button], button, a, [role=img], [role=checkbox], [role=menuitem]';
+    const safe = el => shell(el) && !el.closest(excluded) && !el.querySelector(excluded);
+    const explicit = [...row.querySelectorAll('[data-testid=sender], [data-testid=sender-name]')].find(safe);
+    if (explicit) return explicit;
+    if (!subject) return null;
+    // Outlook nests the display name in the first header line. Only use
+    // painted text before the subject. Titles may contain a private address.
+    const candidates = [...row.querySelectorAll('span[title], div[title]')].filter(el =>
+      (el.compareDocumentPosition(subject) & Node.DOCUMENT_POSITION_FOLLOWING) &&
+      !el.contains(subject) && !el.querySelector('[title]') && safe(el) &&
+      [...el.children].every(child => child.matches('span,bdi,b,strong')) && plain(el, 712));
+    return candidates.length === 1 ? candidates[0] : null;
+  };
   const header = row => {
-    const sender = row.querySelector('[data-testid=sender]') ||
-      row.querySelector(':scope > span[title]:first-child:not(.qq2gS):not(.TtcXM)');
-    const subject = row.querySelector('[data-testid=subject], .TtcXM');
+    const subject = row.querySelector(subjectSelector);
+    const sender = senderField(row, subject);
     const date = row.querySelector('[data-testid=date], .qq2gS[title]');
     // Never use the complete row or aria-label: they can include a preview.
     return {
@@ -99,7 +115,7 @@ async function inspect(request, demo) {
       if (result) return result;
       await new Promise(resolve => setTimeout(resolve, 75));
     } while (performance.now() < deadline);
-    return null;
+    return predicate();
   };
   if (action === 'list') {
     const needle = query?.toLowerCase();
@@ -114,27 +130,34 @@ async function inspect(request, demo) {
     const input = search();
     if (!(input instanceof HTMLInputElement) || !['search','text'].includes(input.type) ||
         input.disabled || input.readOnly) return fail('search_unavailable');
-    const before = rows().map(row => ({row, key: key(row)}));
+    const capture = items => items.map(row => ({row, key: key(row)}));
+    const same = (snapshot, items) => snapshot.length === items.length &&
+      items.every((row, i) => row === snapshot[i].row && key(row) === snapshot[i].key);
+    const outsideMail = el => shell(el) && !el.closest('[role=option],[role=document],[data-testid=preview]');
+    const emptyResult = () => [...document.querySelectorAll('[role=status],h2,h3,[data-testid=no-results],span')]
+      .find(el => el.childElementCount === 0 && outsideMail(el) &&
+        /^(no results( found)?|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(el.innerText.trim()));
+    const results = () => /\/(?:mail|owa)\/(?:[^/]+\/)?search(?:\/|$)/i.test(location.pathname) ||
+      [...document.querySelectorAll('[role=heading],h1,h2,h3,[role=listbox][aria-label],button[aria-label],[role=button][aria-label]')]
+        .some(el => {
+          if (!outsideMail(el)) return false;
+          if (el.matches('button,[role=button]'))
+            return /^(exit search|close search|zakończ wyszukiwanie|zamknij wyszukiwanie)$/i.test(el.getAttribute('aria-label')?.trim());
+          const label = el.matches('[role=listbox]') ? el.getAttribute('aria-label') : el.innerText;
+          return /^(?:(?:top |all |search )?results|(?:najlepsze |wszystkie )?wyniki(?: wyszukiwania)?)(?:$|[\s:(])/i.test(label.trim());
+        });
+    const busy = () => !!find('[aria-busy=true]');
     // A user may have typed unsent text or the previous query may have timed out.
     // Reuse a view only when this isolated world confirmed that exact search.
     const previous = globalThis.outlookSearch;
     globalThis.outlookSearch = undefined;
-    const unchanged = input.value === query && previous?.query === query &&
-      previous.path === location.href && previous.input === input &&
-      previous.rows.length === before.length &&
-      before.every(({row, key}, i) => row === previous.rows[i].row && key === previous.rows[i].key);
-    const emptyResult = () => [...document.querySelectorAll('[role=status],h2,h3,[data-testid=no-results],span')]
-      .find(el => shell(el) && el.childElementCount === 0 &&
-        /^(no results( found)?|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(el.innerText.trim()));
-    const results = () => [...document.querySelectorAll('[role=heading],h1,h2,h3')]
-      .some(el => shell(el) && /^(results|search results|wyniki|wyniki wyszukiwania)$/i.test(el.innerText.trim()));
-    if (unchanged && results() && !find('[aria-busy=true]')) {
-      if (before.length || emptyResult()) {
-        globalThis.outlookSearch = previous;
-        return snapshot(rows());
-      }
+    const initial = rows();
+    if (input.value === query && previous?.query === query && previous.path === location.href &&
+        previous.input === input && same(previous.rows, initial) && results() && !busy() &&
+        (initial.length || emptyResult())) {
+      globalThis.outlookSearch = previous;
+      return snapshot(initial);
     }
-    const oldEmpty = emptyResult();
     input.focus();
     if (document.activeElement !== input || !shell(input)) return fail('search_unavailable');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, query);
@@ -142,24 +165,36 @@ async function inspect(request, demo) {
     await new Promise(resolve => setTimeout(resolve, 100));
     if (!shell(input) || input.value !== query || document.activeElement !== input)
       return fail('search_unavailable');
+    const before = capture(rows());
+    const oldEmpty = emptyResult();
     // Dispatch to the verified input only. Never type via the OS or arbitrary focused controls.
     for (const type of ['keydown', 'keyup']) input.dispatchEvent(new KeyboardEvent(type, {
       bubbles: true, cancelable: true, key: 'Enter', code: 'Enter', keyCode: 13, which: 13
     }));
+    // Virtualized results can reuse any subset of inbox nodes. Require
+    // evidence of a post-submit change and a stable, non-busy result view.
+    let candidate = null;
+    let cleared = false;
     const found = await wait(() => {
-      if (!input.isConnected || input.value !== query || !results() || find('[aria-busy=true]')) return null;
       const current = rows();
+      if (before.length && !current.length) cleared = true;
+      if (!input.isConnected || input.value !== query || busy() || !results()) {
+        candidate = null;
+        return null;
+      }
       if (!current.length) {
         const empty = emptyResult();
-        return empty && empty !== oldEmpty ? [] : null;
+        if (!empty || empty === oldEmpty) { candidate = null; return null; }
+      } else if (!cleared && same(before, current)) {
+        candidate = null;
+        return null;
       }
-      if (before.some(old => current.includes(old.row) && key(old.row) === old.key)) return null;
-      return current;
+      if (candidate && same(candidate, current)) return current;
+      candidate = capture(current);
+      return null;
     });
     if (!found) return fail('search_unconfirmed');
-    globalThis.outlookSearch = {
-      query, input, path: location.href, rows: found.map(row => ({row, key: key(row)}))
-    };
+    globalThis.outlookSearch = {query, input, path: location.href, rows: capture(found)};
     return snapshot(found);
   }
   if (action !== 'read' && action !== 'describe') return fail('unsupported');
