@@ -15,7 +15,7 @@ enum Policy: String, Codable, CaseIterable {
     var description: String {
         switch self {
         case .headers: "Sender, subject and date"
-        case .restricted: "Ask before each search or read"
+        case .restricted: "Ask in chat for each search or read"
         case .full: "Read and search without prompts"
         }
     }
@@ -46,6 +46,7 @@ struct Entry: Decodable, Equatable {
     var result: String {
         switch outcome {
         case "ok": "OK"
+        case "asked": "Asked in chat"
         case "denied": "Denied"
         case "cancelled": "Cancelled"
         case "idle": "15 min idle"

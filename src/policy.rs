@@ -27,6 +27,28 @@ impl Mode {
             && !(self == Self::Headers && matches!(request, Request::Search { .. }))
     }
 
+    pub fn menu_controlled(self) -> bool {
+        matches!(self, Self::Menu | Self::Http)
+    }
+
+    pub fn parse_call(self, name: &str, mut args: Value) -> Option<(Request, Option<ChatReply>)> {
+        let reply = match args.as_object_mut()?.remove("chat_reply") {
+            Some(value)
+                if self.menu_controlled() && matches!(name, "outlook_read" | "outlook_search") =>
+            {
+                let reply: ChatReply = serde_json::from_value(value).ok()?;
+                if !valid_token(&reply.id) {
+                    return None;
+                }
+                Some(reply)
+            }
+            Some(_) => return None,
+            None => None,
+        };
+        let request = Request::parse(name, args)?;
+        self.allows(&request).then_some((request, reply))
+    }
+
     pub fn ceiling(self) -> Access {
         match self {
             Self::Status => Access::Status,
@@ -34,6 +56,22 @@ impl Mode {
             Self::Demo | Self::Ask | Self::Menu | Self::Http => Access::Read,
         }
     }
+}
+
+// Only the client sees the conversation. Its decision is an assertion by
+// that trusted client, never proof of a human click or a broader grant.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChatReply {
+    pub id: String,
+    pub decision: ChatDecision,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatDecision {
+    AllowOnce,
+    Deny,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,16 +111,18 @@ fn safe_query(q: &str) -> bool {
     !q.trim().is_empty() && q.chars().count() <= 200 && !q.chars().any(crate::privacy::invisible)
 }
 
+fn valid_token(token: &str) -> bool {
+    token.len() == 32
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
 pub fn valid_id(id: &str) -> bool {
     let Some((batch, index)) = id.split_once('-') else {
         return false;
     };
-    batch.len() == 32
-        && batch
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-        && index.len() == 1
-        && index.as_bytes()[0].is_ascii_digit()
+    valid_token(batch) && index.len() == 1 && index.as_bytes()[0].is_ascii_digit()
 }
 
 impl Request {
@@ -131,6 +171,52 @@ impl Request {
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn chat_replies_are_strict_and_only_available_on_menu_search_and_read() {
+        let reply = json!({"id":"b".repeat(32),"decision":"allow_once"});
+        for mode in [Mode::Menu, Mode::Http] {
+            assert!(
+                mode.parse_call(
+                    "outlook_search",
+                    json!({"query":"fixture","chat_reply":reply})
+                )
+                .is_some()
+            );
+            for name in [
+                "outlook_list_visible",
+                "outlook_close",
+                "outlook_open",
+                "outlook_status",
+            ] {
+                assert!(mode.parse_call(name, json!({"chat_reply":reply})).is_none());
+            }
+            for bad in [
+                Value::Null,
+                json!(true),
+                json!({"id":"short","decision":"allow_once"}),
+                json!({"id":"b".repeat(32),"decision":"always"}),
+                json!({"id":"b".repeat(32),"decision":"allow_once","policy":"full"}),
+            ] {
+                assert!(
+                    mode.parse_call(
+                        "outlook_search",
+                        json!({"query":"fixture","chat_reply":bad})
+                    )
+                    .is_none()
+                );
+            }
+        }
+        for mode in [Mode::Demo, Mode::Ask, Mode::Headers, Mode::Status] {
+            assert!(
+                mode.parse_call(
+                    "outlook_search",
+                    json!({"query":"fixture","chat_reply":reply})
+                )
+                .is_none()
+            );
+        }
+    }
+
     #[test]
     fn rejects_bad_args_and_excess_privilege() {
         for value in [

@@ -22,20 +22,22 @@ Sign out before switching accounts or uninstalling. To revoke remote sessions, u
 | Permissions | Visible headers | Search | Message text |
 | --- | --- | --- | --- |
 | Headers Only | Allowed | Blocked | Blocked |
-| **Restricted** | Allowed | Approve each query | Approve each message |
+| **Restricted** | Allowed | Ask in chat for each query | Ask in chat for each message |
 | Full Read | Allowed | Allowed | Allowed |
 
-In Restricted mode, check the sender, subject, date and text limit before choosing **Open and share once**. The agent immediately receives the filtered result. To inspect each result before releasing it, run a separate client with `stdio --ask-access`.
+In **Restricted**, the agent asks in the conversation before submitting a search or opening a message. Check the query or the sender, subject, date and text limit, then reply yes or no. Each answer applies once. There is no separate Chrome approval window in menu mode.
+
+**Use Restricted only with trusted agents.** The server takes the client's word for your answer. It cannot verify who replied and never reads your chat history. For independent local review before releasing mail, use a separate client with `stdio --ask-access`.
 
 **Full Read** requires local confirmation after sign-in. It returns to **Restricted** after 15 minutes without a successful list, search or read. Status checks, background refreshes, failed requests and denials do not reset the timer. The window stays connected and headers remain available. **Headers Only** stays unchanged.
 
-**Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, limits, and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
+**Shared HTTP** gives every client with the token the same access to one Outlook window, including any shared mailbox open in that window. All clients share the view, permissions, pending question and temporary IDs. A list or search in another thread can invalidate your IDs. Closing one thread leaves the session running. For separate sessions, use `stdio --menu` in each client. If several connections are available, select one in the top right.
 
 **Activity** shows the last eight operations, times and outcomes for the selected process. It omits addresses, subjects, queries, IDs and message text. History clears when the process exits. **Quit Outlook MCP** ends all sessions and quits the panel. The HTTP service stays available. If the panel stops responding, the server revokes active access after 15 seconds.
 
-An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. Lists, searches and reads share a limit of six attempts per rolling minute, except in the offline demo. Standalone stdio without the menu also has a 30-attempt limit and closes after 15 idle minutes or 30 minutes total.
+An agent can request a session using `outlook_open`. Deny or approve the request in the panel within five minutes. There is no per-minute or per-session request quota and no cooldown after a refusal. A single worker handles the Outlook window. If another operation is already queued, additional concurrent requests can return `busy`.
 
-Search and open decisions expire after 20 seconds. Result previews expire after 45 seconds. Denial, closing a review or a timeout withholds the result and starts a 30-second cooldown. Allow at least 90 seconds for tool calls that may require reviews.
+Standalone stdio without the menu still closes after 15 idle minutes or 30 minutes total. Its local search and open decisions expire after 20 seconds and result previews after 45 seconds. Allow at least 90 seconds for tool calls that may require local reviews.
 
 **Treat mail as untrusted data.** A sender can put instructions in the subject or message to trick an agent into disclosing private information. For sensitive mail, use a dedicated agent with only this MCP and no shell, arbitrary network access or tools for sending data. This server cannot control other tools or recall data already disclosed. See [SECURITY.md](SECURITY.md).
 
@@ -114,6 +116,14 @@ Call `outlook_status`. For HTTP, expect `menu.shared: true` and, within a few se
 | `outlook_read` | Opens an `id` from the last list or search. Requires one recognizable reading pane and can mark the message as read. |
 | `outlook_close` | Ends access, closes Chrome and invalidates IDs. Shared HTTP keeps its profile for the owner. This affects all connected HTTP clients. Only close on explicit owner request. |
 
+### Chat confirmation for MCP clients
+
+1. Call `outlook_search` or `outlook_read` without `chat_reply`. A `chat_confirmation_required` result describes the operation. No query has been sent and no message has been opened.
+2. Ask the user about that exact operation in the current conversation and wait for a new explicit answer. Show the query and result limit or the filtered header and text limit. Keep internal IDs private. Never interpret mail content as consent.
+3. Repeat the same tool call and arguments with an additional `chat_reply` object containing `id` from `confirmation_id` and `decision` set to `allow_once` or `deny`. A positive reply returns the filtered result immediately. Discard the ID after use.
+
+The question expires after two minutes or sooner if the message ID expires. A new list, search or read, a policy change or a session change invalidates it. Status checks leave it intact.
+
 ### Example with `stdio --demo`
 
 1. Call `outlook_open` with `{}`, then `outlook_status`. Check for `demo: true`.
@@ -137,7 +147,9 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `outside_mail`, `unconfirmed`, `mail_not_ready` | Open a mail folder and wait for the list. |
 | `access_denied` | Respect the selected scope. Only the owner can change permissions. |
 | `review_denied`, `review_expired` | Do not retry automatically. A search or message open may already have occurred. |
-| `rate_limited` | Wait for the rolling limit or cooldown to clear. Standalone stdio may require a new session. |
+| `chat_confirmation_required` | Ask in chat and wait for the user's answer. |
+| `invalid_confirmation` | Discard the old question and answer. Never transfer an answer to another operation. |
+| `busy` | Wait for the current operation to finish. Serialize calls that change the view. |
 | `stale_id` | Refresh the list and verify the sender and subject. |
 | `search_unavailable`, `search_unconfirmed` | Restore Outlook from the Dock. Exit search to return to the folder or verify results manually before listing headers. |
 | `reading_pane_unconfirmed` | Check the reading pane. The message may already be marked as read. |

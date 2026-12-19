@@ -1,5 +1,4 @@
-//! A fresh, offline window for one decision. Outlook and the MCP client
-//! have no API to answer it. The payload is transported as a CDP value.
+//! Standalone stdio reviews only. Menu-controlled sessions use chat instead.
 use super::{Browser, Failure, Header, Result};
 use serde::Serialize;
 use serde_json::Value;
@@ -41,13 +40,13 @@ impl Review<'_> {
         }
     }
 
-    fn display(&self, headless: bool, single: bool) -> Result<Browser> {
+    fn display(&self, headless: bool) -> Result<Browser> {
         let mut window = Browser::blank(headless, true).map_err(|_| Failure::BrowserUnavailable)?;
         window.set_document(PAGE)?;
         let payload = serde_json::to_value(self).map_err(|_| Failure::InvalidResponse)?;
         if window.evaluate(
             RENDER,
-            serde_json::json!({"review":payload, "seconds":self.timeout().as_secs(),"single":single}),
+            serde_json::json!({"review":payload, "seconds":self.timeout().as_secs()}),
         )? != true
         {
             return Err(Failure::ReviewDenied);
@@ -55,9 +54,9 @@ impl Review<'_> {
         Ok(window)
     }
 
-    pub(crate) fn confirm(self, single: bool, active: impl Fn() -> Result<()>) -> Result<()> {
+    pub(crate) fn confirm(self, active: impl Fn() -> Result<()>) -> Result<()> {
         active()?;
-        let mut window = self.display(false, single)?;
+        let mut window = self.display(false)?;
         wait_for_owner(&mut window, Instant::now() + self.timeout(), active)
     }
 }

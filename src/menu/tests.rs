@@ -94,8 +94,8 @@ fn full_read_idles_to_restricted_but_preserves_the_tab_and_requires_review() {
     assert_eq!(status["menu"]["policy"], "restricted");
     assert_eq!(status["rendered_rows"], 2);
     assert_eq!(c.authorize(&read()), Ok(Policy::Restricted));
-    assert!(Policy::Restricted.asks(&Review::Search {
-        query: "weekly",
+    assert!(Policy::Restricted.asks(&Request::Search {
+        query: "weekly".into(),
         limit: 1
     }));
     assert!(!c.test_command("select", Some(Policy::Restricted)));
@@ -193,16 +193,14 @@ fn mode_matrix_uses_only_the_required_reviews_on_fictional_messages() {
         let mut prompts = Vec::new();
         let mut run = |request: Request| {
             let policy = c.authorize(&request)?;
-            browser.reviewed_data(request, |review| {
-                if policy.asks(&review) {
-                    prompts.push(match review {
-                        Review::Open { .. } => "open",
-                        Review::Search { .. } => "search",
-                        Review::Share { .. } => "share",
-                    });
-                }
-                Ok(())
-            })
+            if policy.asks(&request) {
+                prompts.push(match request {
+                    Request::Read { .. } => "open",
+                    Request::Search { .. } => "search",
+                    _ => panic!("unexpected chat question"),
+                });
+            }
+            browser.reviewed_data(request, |_| Ok(()))
         };
         run(Request::List {
             limit: 1,

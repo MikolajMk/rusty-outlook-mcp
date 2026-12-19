@@ -28,16 +28,12 @@ function render(payload) {
   };
   if (review.kind === 'search') {
     describe('Search Outlook?',
-      payload.single ? 'Microsoft may save this query. The agent gets matching headers immediately.' :
-        'Microsoft may save this query. You’ll review the results before sharing.',
+      'Microsoft may save this query. You’ll review the results before sharing.',
       'Search once');
     entry('Query', review.query);
     entry('Limit', String(review.limit));
   } else if (review.kind === 'open') {
-    if (payload.single) describe('Share this message?',
-      'The agent gets the filtered text immediately. Outlook may mark the message as read.',
-      'Open and share once');
-    else describe('Open this message?',
+    describe('Open this message?',
       'Outlook may mark it as read. You’ll review the text before sharing.',
       'Open once');
     header(review.header);

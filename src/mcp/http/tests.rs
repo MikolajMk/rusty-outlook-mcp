@@ -211,3 +211,116 @@ async fn two_http_clients_share_a_mailbox_owner_decisions_and_revocation() {
     .await
     .unwrap()
 }
+
+fn answer(mut args: Value, question: &Value, decision: &str) -> Value {
+    assert_eq!(question["code"], "chat_confirmation_required");
+    assert_eq!(question["untrusted_content"], true);
+    assert_eq!(question["confirmation_id"].as_str().unwrap().len(), 32);
+    assert!(question.get("message").is_none());
+    args["chat_reply"] = json!({"id":question["confirmation_id"],"decision":decision});
+    args
+}
+
+#[tokio::test]
+#[ignore = "offline Chrome"]
+async fn restricted_chat_only_releases_the_approved_operation_once() {
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let (_worker, queue, menu) = Worker::offline_shared(profile);
+        let (client, server) = start(queue).await;
+        client.init().await;
+        let catalog = client.rpc("tools/list", json!({})).await;
+        let tools = catalog["result"]["tools"].as_array().unwrap();
+        for tool in tools {
+            let asks = matches!(
+                tool["name"].as_str(),
+                Some("outlook_read" | "outlook_search")
+            );
+            assert_eq!(
+                tool["inputSchema"]["properties"]["chat_reply"].is_object(),
+                asks
+            );
+        }
+        let query = json!({"query":"Friday","limit":2});
+        let search = client.tool("outlook_search", query.clone()).await;
+        assert_eq!(search["review"]["query"], "Friday");
+        assert!(search.get("headers").is_none());
+        let status = client.tool("outlook_status", json!({})).await;
+        assert_eq!(status["rendered_rows"], 4, "no search before consent");
+        assert!(!status.to_string().contains("Friday"));
+        let approved = answer(query.clone(), &search, "allow_once");
+        let results = client.tool("outlook_search", approved.clone()).await;
+        assert_eq!(results["headers"][0]["subject"], "Weekly update");
+        assert_eq!(
+            client.tool("outlook_search", approved).await["code"],
+            "invalid_confirmation"
+        );
+        let read = json!({"id":results["headers"][0]["id"],"max_chars":100});
+        let question = client.tool("outlook_read", read.clone()).await;
+        assert_eq!(question["review"]["header"]["sender"], "Sam Example");
+        assert_eq!(question["review"]["header"]["subject"], "Weekly update");
+        assert_eq!(question["review"]["max_chars"], 100);
+        assert!(!question.to_string().contains("Bring your notes"));
+        let ok = answer(read.clone(), &question, "allow_once");
+        let mut modified = ok.clone();
+        modified["max_chars"] = json!(101);
+        assert_eq!(
+            client.tool("outlook_read", modified).await["code"],
+            "invalid_confirmation"
+        );
+        assert_eq!(
+            client.tool("outlook_read", ok).await["code"],
+            "invalid_confirmation"
+        );
+        let question = client.tool("outlook_read", read.clone()).await;
+        let denied = answer(read.clone(), &question, "deny");
+        assert_eq!(
+            client.tool("outlook_read", denied).await["code"],
+            "review_denied"
+        );
+        assert_eq!(
+            client
+                .tool(
+                    "outlook_read",
+                    answer(read.clone(), &question, "allow_once")
+                )
+                .await["code"],
+            "invalid_confirmation"
+        );
+        // Exercise the old 30-second cooldown, six-per-minute rate limit
+        // and 30-request budget, without advancing any clock.
+        let mut latest = Value::Null;
+        for _ in 0..36 {
+            latest = client
+                .tool("outlook_list_visible", json!({"limit":1}))
+                .await;
+            assert_eq!(latest["headers"][0]["sender"], "Sam Example");
+        }
+        let read = json!({"id":latest["headers"][0]["id"]});
+        let question = client.tool("outlook_read", read.clone()).await;
+        let ok = answer(read.clone(), &question, "allow_once");
+        let body = client.tool("outlook_read", ok.clone()).await;
+        assert!(
+            body["message"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Bring your notes")
+        );
+        assert_eq!(
+            client.tool("outlook_read", ok).await["code"],
+            "invalid_confirmation"
+        );
+        let question = client.tool("outlook_search", query.clone()).await;
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        assert_eq!(
+            client
+                .tool("outlook_search", answer(query, &question, "allow_once"))
+                .await["code"],
+            "invalid_confirmation"
+        );
+        server.abort();
+    })
+    .await
+    .unwrap()
+}

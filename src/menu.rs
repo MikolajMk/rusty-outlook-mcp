@@ -1,7 +1,7 @@
 //! Owner-only state for one server process. HTTP clients share one controller.
 //! Every policy change invalidates work already queued or awaiting approval.
 mod transport;
-use crate::browser::{Failure, Review, State, Status};
+use crate::browser::{Failure, State, Status};
 use crate::policy::Request;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -28,11 +28,8 @@ impl Policy {
     pub fn allows(self, request: &Request) -> bool {
         self != Self::Headers || !matches!(request, Request::Read { .. } | Request::Search { .. })
     }
-    pub fn asks(self, review: &Review<'_>) -> bool {
-        match self {
-            Self::Headers | Self::Full => false,
-            Self::Restricted => !matches!(review, Review::Share { .. }),
-        }
+    pub fn asks(self, request: &Request) -> bool {
+        self == Self::Restricted && matches!(request, Request::Search { .. } | Request::Read { .. })
     }
 }
 
@@ -361,6 +358,7 @@ impl Controller {
             _ => return,
         };
         let outcome = match result {
+            Ok(data) if data["code"] == "chat_confirmation_required" => "asked",
             Ok(_) => "ok",
             Err(Failure::AccessDenied | Failure::ReviewDenied | Failure::ReviewExpired) => "denied",
             Err(Failure::Cancelled) => "cancelled",

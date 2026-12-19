@@ -107,7 +107,7 @@ pub enum Failure {
     ApprovalRequired,
     ReviewDenied,
     ReviewExpired,
-    RateLimited,
+    InvalidConfirmation,
     SignIn,
     NetworkError,
     OutsideOutlook,
@@ -133,10 +133,10 @@ impl Failure {
             Self::ReviewDenied => {
                 "No permission for this request. Do not retry. A message may already have been opened or a search submitted."
             }
-            Self::ReviewExpired => {
-                "Local review expired. No data released. Do not retry automatically."
+            Self::ReviewExpired => "Review expired. No data released. Do not retry automatically.",
+            Self::InvalidConfirmation => {
+                "Chat confirmation is invalid, expired or no longer matches. Do not retry with the previous answer."
             }
-            Self::RateLimited => "Request limit reached. Stop and wait for the owner.",
             Self::AccessDenied => "This session does not allow that operation.",
             Self::SignIn => "Complete sign-in in Chrome. Never share credentials in chat.",
             Self::OutsideOutlook | Self::OutsideMail | Self::MailNotReady => {
@@ -311,6 +311,31 @@ impl Browser {
         let raw = self.evaluate(INSPECT, json!({"action":"status"}))?;
         serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)
     }
+    fn describe(&mut self, id: &str) -> Result<Header> {
+        let raw = self.evaluate(INSPECT, json!({"action":"describe","id":id}))?;
+        let mut header: Header =
+            serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+        if header.id.as_deref() != Some(id) {
+            return Err(Failure::StaleId);
+        }
+        header.filter()?;
+        Ok(header)
+    }
+
+    // Describe a pending operation without submitting a query or clicking a
+    // message. The isolated world verifies the same row again on redemption.
+    pub fn chat_preview(&mut self, request: &Request) -> Result<Value> {
+        match request {
+            Request::Search { query, limit } => Ok(json!({
+                "kind":"search", "query":query, "limit":limit
+            })),
+            Request::Read { id, max_chars } => Ok(json!({
+                "kind":"read", "header":self.describe(id)?, "max_chars":max_chars
+            })),
+            _ => Err(Failure::AccessDenied),
+        }
+    }
+
     // Keep approval and execution on one worker. Review the same immutable
     // request and result that cross each boundary, never a later re-fetch.
     pub fn reviewed_data(
@@ -327,13 +352,7 @@ impl Browser {
                 Some(query.clone())
             }
             Request::Read { id, max_chars } => {
-                let raw = self.evaluate(INSPECT, json!({"action":"describe","id":id}))?;
-                let mut header: Header =
-                    serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-                if header.id.as_ref() != Some(id) {
-                    return Err(Failure::StaleId);
-                }
-                header.filter()?;
+                let header = self.describe(id)?;
                 confirm(Review::Open {
                     header: &header,
                     max_chars: *max_chars,
