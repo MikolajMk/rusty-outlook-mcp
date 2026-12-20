@@ -287,6 +287,22 @@ struct PaneLinks {
     time_labels: Coverage,
     contact_controls: Coverage,
     disclosure_controls: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    header_issues: Option<HeaderIssues>,
+}
+
+// Aggregate refusal reasons for the last sample. No per-message
+// descriptions, counts, or arbitrary page-supplied values are allowed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct HeaderIssues {
+    no_leading_header: bool,
+    competing_headers: bool,
+    no_contact_control: bool,
+    no_disclosure_control: bool,
+    competing_dates: bool,
+    only_partial_date: bool,
+    no_display_label: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

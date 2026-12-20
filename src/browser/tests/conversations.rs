@@ -435,6 +435,7 @@ fn sender_search_with_only_a_conversation_row_and_unkeyed_bodies_stops_before_se
                 time_labels: Coverage::None,
                 contact_controls: Coverage::None,
                 disclosure_controls: Coverage::None,
+                header_issues: None,
             }),
         }
     );
@@ -482,6 +483,7 @@ fn route_and_element_ids_alone_do_not_verify_an_interactive_reply_header() {
     assert_eq!(diagnostic.cause, ConflictCause::MissingReplyHeader);
     let links = diagnostic.links.unwrap();
     assert!(links.route_matches && links.controls_pane && links.list_expander);
+    assert!(links.header_issues.unwrap().no_contact_control);
     assert_eq!(links.unique_container_ids, Coverage::All);
     assert_eq!(links.unique_body_ids, Coverage::All);
     assert_eq!(links.labelled_by, Coverage::All);
@@ -753,4 +755,113 @@ fn unkeyed_choices_reject_a_nested_document_and_expire_even_without_dom_changes(
     let choices = b.data(req).unwrap();
     b.evaluate("function(){for (const h of globalThis.outlookHandles.values()) h.created -= 121000;return true;}",Value::Null).unwrap();
     assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn an_action_in_a_heading_does_not_hide_or_supply_the_reply_label() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"
+        interactive(root);
+        for (const wrapper of root.children) {
+            const heading = wrapper.querySelector('[role=heading]');
+            const action = document.createElement('button');
+            action.textContent = 'Private action text';
+            heading.append(action);
+            const stamp = wrapper.querySelector('.stamp');
+            stamp.setAttribute('role','button');
+            stamp.textContent = stamp.textContent.replace('Fri 1/2/2026 ', 'pt. 02.01.2026 ').replace(' AM','');
+        }
+    "#,
+    );
+    let choices = b.data(req).unwrap();
+    assert_eq!(choices["snapshot_bound"], true);
+    assert!(!choices.to_string().contains("Private"));
+    let headers = choices["headers"].as_array().unwrap();
+    assert!(headers.iter().all(|h| h["heading"] == "Jules Fixture"));
+    let index = headers
+        .iter()
+        .position(|h| h["date_time"] == "2026-01-02T11:20:00")
+        .unwrap();
+    assert_eq!(
+        b.data(read(&choices, index)).unwrap()["message"]["text"],
+        "Revised draft"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn nested_contact_controls_do_not_make_a_recipient_or_an_action_a_sender() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"
+        interactive(root);
+        for (const wrapper of root.children) {
+            const heading = wrapper.querySelector('[role=heading]');
+            heading.innerHTML = '<button aria-label="Private address">Private action</button>';
+            heading.insertAdjacentHTML('beforeend','<span role="button" aria-haspopup="dialog">Private recipient 1</span><span role="button" aria-haspopup="dialog">Private recipient 2</span>');
+            wrapper.querySelector('.stamp').remove();
+        }
+    "#,
+    );
+    let diag = conflict(b.data(req));
+    assert_eq!(diag.cause, ConflictCause::MissingReplyHeader);
+    assert!(diag.links.unwrap().header_issues.unwrap().no_display_label);
+    assert!(!json!(diag).to_string().contains("Private"));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn reply_dates_require_an_unambiguous_calendar_and_never_come_from_attributes() {
+    let mut b = thread();
+    for (date, lang, expected) in [
+        ("Fri 18/12/2026", "en", Some("2026-12-18T11:10:00")),
+        ("Fri 12/18/2026", "en", Some("2026-12-18T11:10:00")),
+        ("Fri 02/01/2026", "en-GB", Some("2026-01-02T11:10:00")),
+        ("Fri 02/01/2026", "en", None),
+        ("Fri 31/02/2026", "en-GB", None),
+    ] {
+        let req = unkeyed_folder(
+            &mut b,
+            &format!(
+                r#"
+            interactive(root);
+            document.documentElement.lang = '{lang}';
+            for (const wrapper of root.children) {{
+                const stamp = wrapper.querySelector('.stamp');
+                stamp.title = 'Private header 10:43';
+                stamp.textContent = stamp.textContent.replace('Fri 1/2/2026 ', '{date} ').replace(' AM','');
+            }}
+        "#
+            ),
+        );
+        let result = b.data(req).unwrap();
+        assert_eq!(result["headers"][0]["date_time"], json!(expected));
+        assert!(!result.to_string().contains("Private"));
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn diagnostic_separates_header_and_date_ambiguity_without_exposing_labels() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"
+        interactive(root);
+        root.firstChild.querySelector('[role=heading]').remove();
+        root.children[1].querySelector('[role=heading]').insertAdjacentHTML('beforebegin','<h4>Secret heading</h4>');
+        root.lastChild.querySelector('.stamp').insertAdjacentHTML('afterend','<span>10:23</span>');
+    "#,
+    );
+    let diagnostic = conflict(b.data(req));
+    let flags = diagnostic.links.unwrap().header_issues.unwrap();
+    assert!(flags.no_leading_header && flags.competing_headers && flags.competing_dates);
+    let mut wire = json!(diagnostic);
+    assert!(!wire.to_string().contains("Secret"));
+    wire["links"]["header_issues"]["text"] = json!("sensitive");
+    assert!(serde_json::from_value::<PaneConflict>(wire).is_err());
 }

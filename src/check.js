@@ -698,7 +698,7 @@ async function inspect(request, demo) {
   };
   // No DOM text, identifiers, element names, counts or attribute values are
   // reported. Derive only fixed, typed signals for the final failed sample.
-  const diagnostic = ({cause, pane, candidates, root, row}) => {
+  const diagnostic = ({cause, pane, candidates, root, row, issues}) => {
     const coverage = predicate => {
       const count = candidates.filter(predicate).length;
       return !count ? 'none' : count === candidates.length ? 'all' : 'partial';
@@ -707,7 +707,7 @@ async function inspect(request, demo) {
       cause, pane, row_item:!!item.itemid, row_conversation:!!item.convid,
       links: (cause === 'missing_reply_key' || (cause === 'missing_reply_header' &&
         candidates.every(c => !c.itemid && !c.messageid))) && pane && candidates.length <= 100
-        ? paneLinks(root, row, candidates, coverage) : null,
+        ? {...paneLinks(root, row, candidates, coverage), header_issues:issues} : null,
       item_keys:coverage(c => c.itemid), conversation_keys:coverage(c => c.convid),
       message_keys:coverage(c => c.messageid), articles:coverage(c => c.article),
       labelled_bodies:coverage(c => c.body.matches(bodyLabel + ',[data-testid=message-body]')),
@@ -768,43 +768,111 @@ async function inspect(request, demo) {
     return true;
   };
 
-  // Headings are labels, not necessarily senders. Never treat the whole
-  // wrapper, an accessibility label, a recipient list or a preview as one.
-  const unkeyedHeader = c => {
+  // A compound header can contain a person's name, a date and action
+  // buttons. Do not copy the full header or infer a sender from a control.
+  const replyLabel = (heading, contacts, before) => {
+    const usable = el => !el.closest('a,[role=link],button,[role=menuitem],[role=img]') &&
+      !el.querySelector('a,button,[role=link],input,textarea,[role=menuitem]');
+    const labelText = el => {
+      if (!usable(el)) return null;
+      const text = plain(el, 713);
+      return text && text.length <= 712 && !text.includes('\n') ? text : null;
+    };
+    // A contact needs to be part of the actual heading. Contacts outside
+    // it may belong to a recipient list. Never return their names.
+    const inside = contacts.filter(el => heading?.contains(el) && el !== heading);
+    if (inside.length > 1) return null;
+    if (inside.length === 1 && inside[0].matches('[aria-haspopup=dialog]')) {
+      const label = labelText(inside[0]);
+      if (label) return label;
+    }
+    if (heading && !heading.querySelector('button,[role=button],[aria-haspopup]')) {
+      const label = labelText(heading);
+      if (label) return label;
+    }
+    // A focusable control alone does not establish a name. Only retain a
+    // label already present in the approved row, painted in a contact or
+    // a heading. Ignore tooltips, inaccessible text and adjacent controls.
+    const approved = item.fields.sender;
+    if (!approved) return null;
+    const matches = before('span,bdi,strong,div').filter(el =>
+      !el.childElementCount && (heading?.contains(el) || contacts.some(c => c.contains(el))) &&
+      labelText(el) === approved);
+    return matches.length === 1 ? approved : null;
+  };
+
+  const replyTimestamp = value => {
+    const known = parseTimestamp(value);
+    if (known) return known;
+    // A numeric date can be day-first or month-first. Accept only the
+    // order established by the locale or by an impossible month number.
+    const parts = /^(?:\p{L}{2,12}\.?,? )?(\d{1,2})\/(\d{1,2})\/(\d{4}),? (\d{1,2}):(\d{2})(?: ([AP]M))?$/iu.exec(value);
+    if (!parts) return null;
+    const [,a,b,year,hour,minute,period] = parts;
+    const lang = document.documentElement.lang;
+    const monthFirst = +b > 12 || (+a <= 12 && /^en-US$/i.test(lang));
+    const dayFirst = +a > 12 || (+b <= 12 && /^(en-(GB|IE|AU|NZ)|pl(-PL)?)$/i.test(lang));
+    if (monthFirst === dayFirst) return null;
+    const [day, month] = dayFirst ? [a,b] : [b,a];
+    let h = +hour;
+    if (period) {
+      if (h < 1 || h > 12) return null;
+      h = h % 12 + (period.toUpperCase() === 'PM' ? 12 : 0);
+    }
+    return parseTimestamp(day + '.' + month + '.' + year + ' ' + h + ':' + minute);
+  };
+  const displayDates = before => {
+    const times = new Set();
+    const clock = /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu;
+    // Outlook can put the time inside its expandable heading. Accept
+    // only a complete date/time-shaped text node, never button captions,
+    // a title or a substring of other prose.
+    for (const el of before(replyDate + ',time,span,div,bdi')) {
+      if (el.closest('a,[role=link],button,[role=menuitem],[role=img]') ||
+          ![...el.children].every(child => child.matches('svg,[aria-hidden=true i]'))) continue;
+      const value = plain(el, 101)?.replace(/\s+/g,' ');
+      if (value && value.length <= 100 && (replyTimestamp(value) || clock.test(value))) times.add(value);
+    }
+    return [...times];
+  };
+  const unkeyedHeader = (c, issues = null) => {
+    const reject = key => {
+      if (issues) issues[key] = true;
+      return null;
+    };
     const {owner, body} = c;
     const before = selector => fieldsIn(owner, selector).filter(el =>
       el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING);
-    const headings = before(headingSelector);
+    const allHeadings = before(headingSelector);
+    const headings = allHeadings.filter(el => !allHeadings.some(other => other !== el && el.contains(other)));
     const headers = before('header');
     if (headings.length > 1 || headers.length > 1 ||
-        (headers.length && headings.length && !headers[0].contains(headings[0]))) return null;
+        (headers.length && headings.length && !headers[0].contains(headings[0])))
+      return reject('competing_headers');
     const heading = headings[0];
     const header = headers[0] || heading;
-    if (!header) return null;
+    if (!header) return reject('no_leading_header');
     const explicit = replyHeader(c, before);
-    // Allow semantic message headers in an article, or the interactive
-    // header of an expanded reply. A generic div and a date do not suffice.
-    if (!(explicit && c.article && owner.contains(c.article) && c.article.contains(header)) &&
-        (!before(contactSelector).length || !before('[aria-expanded]').length)) return null;
+    const contacts = before(contactSelector);
+    if (!(explicit && c.article && owner.contains(c.article) && c.article.contains(header))) {
+      if (!contacts.length) return reject('no_contact_control');
+      if (!before('[aria-expanded]').length) return reject('no_disclosure_control');
+    }
     const fields = explicit || {sender:null, subject:null, date:null, date_time:null};
-    if (!explicit && heading && !heading.querySelector('a,button,[role=link],input,textarea')) {
-      const text = plain(heading, 713);
-      if (text && text.length <= 712 && !text.includes('\n')) fields.heading = text;
+    if (!explicit) {
+      const label = replyLabel(heading, contacts, before);
+      if (label) fields.heading = label;
     }
     if (!fields.date) {
-      // Some Outlook layouts paint a plain date next to the heading.
-      // Keep only a whole, date-shaped field, never arbitrary nearby text.
-      const times = before(replyDate + ',time,span,div').filter(el =>
-        !el.childElementCount && !el.closest('a,button,[role=button],[role=link]'))
-        .map(el => plain(el, 101)).filter(text => text && text.length <= 100)
-        .filter(text => parseTimestamp(text) ||
-          /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu.test(text));
+      const times = displayDates(before);
+      if (times.length > 1) return reject('competing_dates');
       if (times.length === 1) {
         fields.date = times[0];
-        fields.date_time = parseTimestamp(fields.date);
+        fields.date_time = replyTimestamp(fields.date);
       }
     }
-    return fields.sender || fields.subject || fields.heading || fields.date_time ? fields : null;
+    if (fields.sender || fields.subject || fields.heading || fields.date_time) return fields;
+    return reject(fields.date ? 'only_partial_date' : 'no_display_label');
   };
 
   // Bind to the exact DOM objects, not a row index, Outlook's generated
@@ -865,7 +933,7 @@ async function inspect(request, demo) {
     if (roots.length && !active.length) return pending('missing_body');
     const root = active[0] || document;
     const candidates = bodies(root).map(body => identify(body, root));
-    const conflict = cause => pending({cause, pane:root !== document, candidates, root, row});
+    const conflict = (cause, issues) => pending({cause, pane:root !== document, candidates, root, row, issues});
     // A reply disappearing during a re-render does not make the remaining
     // reply the intended one. A known message key can still resolve it.
     if (candidates.length > 1) sawGroup = true;
@@ -910,8 +978,13 @@ async function inspect(request, demo) {
     if (!chosen) {
       const replies = candidates.slice(0, 10);
       if (replies.some(c => c.body.closest('[aria-busy=true]'))) return pending('busy');
-      const fields = replies.map(c => unkeyed ? unkeyedHeader(c) : replyHeader(c));
-      if (fields.some(h => !h)) return conflict('missing_reply_header');
+      const issues = unkeyed ? {
+        no_leading_header:false, competing_headers:false, no_contact_control:false,
+        no_disclosure_control:false, competing_dates:false, only_partial_date:false,
+        no_display_label:false
+      } : undefined;
+      const fields = replies.map(c => unkeyed ? unkeyedHeader(c, issues) : replyHeader(c));
+      if (fields.some(h => !h)) return conflict('missing_reply_header', issues);
       const signature = JSON.stringify([location.href, candidates.map(c => [c.itemid, c.messageid, c.convid]), fields]);
       if (candidate?.row === row && candidate.signature === signature &&
           (!unkeyed || (candidate.guard?.root === root && candidate.guard.valid())) &&

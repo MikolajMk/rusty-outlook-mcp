@@ -43,3 +43,9 @@ The offline suite exercises two independent ways to confirm a newly opened threa
 Running the search setup against 0.13.2 reproduced `multiple_bodies` with `missing_reply_key`. The route matched and every reply had its own container, heading and controls. The same setup on 0.13.3 returned choices and the selected synthetic reply.
 
 The negative cases cover a different route, an incomplete set of keys, missing or competing headers, hidden siblings, forged headings in mail, equal labels after redaction, nested documents, expiry, a new snapshot, changes in visibility through an external style, and transient changes to content or ownership. These are synthetic fixtures. A successful fixture run cannot establish that a specific live conversation has sufficiently distinct headers.
+
+## Compound headers in 0.13.4
+
+An authorized check of 0.13.3 confirmed a transition to the exact conversation and reached `missing_reply_header`. The app did not return choices or text. The structural report could establish that header elements were present. It could not establish which condition prevented the reader from obtaining a usable label.
+
+A synthetic header containing a contact and an action button, with the time in the expandable control, reproduces that refusal on 0.13.3. On 0.13.4 the test reads only the selected reply, excluding the action caption. Separate tests check competing recipient controls, unknown date order, invalid dates, and combinations of header and date conflicts. The diagnostic flags cover the last failed observation and reject free-form data. The synthetic reproduction alone does not establish which condition occurred on a live mailbox.
