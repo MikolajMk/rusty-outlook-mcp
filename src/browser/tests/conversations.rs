@@ -925,3 +925,92 @@ fn two_competing_sender_headings_or_a_recipient_without_a_sender_do_not_supply_a
         assert!(!json!(diag).to_string().contains("Private"));
     }
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn cosmetic_pane_updates_preserve_the_same_verified_reply() {
+    let mut b = thread();
+    let req = unkeyed_folder(&mut b, "");
+    let page = b.data(req).unwrap();
+    app(
+        &mut b,
+        r#"{
+        const root=pane.firstChild;
+        root.classList.add('focused');
+        root.querySelector('header').append(document.createElement('button'));
+    }"#,
+    );
+    let req = read(&page, 1);
+    let data = b.data(req).unwrap();
+    assert_eq!(data["message"]["text"], "Revised draft");
+    assert_eq!(data["message"]["opened"], false);
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn direct_read_refuses_a_second_document_and_ends_at_the_reply_separator() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for content in [
+        "Current<section role=document aria-label='Message body'>Prior</section>",
+        "Current<section data-testid=message-body>Prior</section>",
+    ] {
+        app(
+            &mut b,
+            &format!(
+                r#"render('');list.firstChild.click();pane.firstChild.innerHTML="{content}";"#
+            ),
+        );
+        let req = first(&mut b);
+        assert_eq!(conflict(b.data(req)).cause, ConflictCause::NestedBodies);
+    }
+    app(
+        &mut b,
+        r#"render('');list.firstChild.click();
+        pane.firstChild.innerHTML='<table><tr><td>June</td><td>100</td></tr></table><div>Current</div>End<div id="divRplyFwdMsg">From</div><div>Prior</div>';"#,
+    );
+    let req = first(&mut b);
+    let result = b.data(req).unwrap();
+    assert_eq!(result["message"]["text"], "June 100\nCurrent\nEnd");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_complete_semantic_reply_in_one_article_needs_no_header_wrapper() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        "for (const h of root.querySelectorAll('header')) h.replaceWith(...h.childNodes)",
+    );
+    let choices = b.data(req).unwrap();
+    let data = b.data(read(&choices, 1)).unwrap();
+    assert_eq!(data["message"]["text"], "Revised draft");
+    let req = unkeyed_folder(
+        &mut b,
+        "const h=root.firstChild.querySelector('header');h.querySelector('time').remove();h.replaceWith(...h.childNodes)",
+    );
+    assert_eq!(
+        conflict(b.data(req)).cause,
+        ConflictCause::MissingReplyHeader
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn only_a_pure_message_wrapper_can_share_a_body_boundary() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"render('');list.firstChild.click();
+        pane.firstChild.setAttribute('aria-label','Message body');
+        pane.firstChild.innerHTML='<div><div role="document">Only message</div></div>';"#,
+    );
+    let req = first(&mut b);
+    assert_eq!(b.data(req).unwrap()["message"]["text"], "Only message");
+    app(&mut b, "pane.firstChild.firstChild.dataset.convid='other'");
+    let req = first(&mut b);
+    assert_eq!(conflict(b.data(req)).cause, ConflictCause::NestedItem);
+    app(&mut b, "delete pane.firstChild.firstChild.dataset.convid");
+    app(&mut b, "pane.firstChild.prepend('Different message')");
+    let req = first(&mut b);
+    assert_eq!(conflict(b.data(req)).cause, ConflictCause::NestedBodies);
+}

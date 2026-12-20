@@ -30,9 +30,8 @@ pub struct PlainText {
     pub truncated: bool,
 }
 
-pub fn clean(raw: &str, limit: usize, multiline: bool) -> PlainText {
-    let normalized: String = raw
-        .chars()
+pub fn normalize(raw: &str, multiline: bool) -> String {
+    raw.chars()
         .filter_map(|c| match c {
             '\n' if multiline => Some('\n'),
             '\n' | '\r' | '\t' => Some(' '),
@@ -44,7 +43,11 @@ pub fn clean(raw: &str, limit: usize, multiline: bool) -> PlainText {
             ']' => Some('］'),
             _ => Some(c),
         })
-        .collect();
+        .collect()
+}
+
+pub fn clean(raw: &str, limit: usize, multiline: bool) -> PlainText {
+    let normalized = normalize(raw, multiline);
     let filtered = SENSITIVE.replace_all(&normalized, |captures: &regex::Captures<'_>| {
         let link = captures.name("link").map_or("", |m| m.as_str());
         let suffix = &link[link.trim_end_matches([')', '.', ',', '!', '?']).len()..];

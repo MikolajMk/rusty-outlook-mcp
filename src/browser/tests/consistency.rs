@@ -255,3 +255,198 @@ fn inbox_waits_for_hydration_while_unrelated_folder_branches_load() {
         "unknown"
     );
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn inbox_counts_do_not_hide_the_folder_tree_or_tab_strip() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        go(folders[0],tabs[0]);
+        folders[1].hidden=folders[2].hidden=true;
+        folders[0].dataset.folderid='anchor';
+        tabs[0].setAttribute('aria-label','Focused 5');
+        tabs[1].setAttribute('aria-label','Other, 1 new');
+        const tree=document.querySelector('[role=tree]');
+        for(let i=0;i<29;++i) {
+            const item=folders[3].cloneNode(true);
+            item.dataset.folderid='custom-'+i;item.textContent='Rule '+i;tree.append(item);
+        }
+    "#,
+    );
+    for label in [
+        "Inbox, 8 unread emails",
+        "Inbox, 1 unread email",
+        "Inbox, 8 unread messages, 120 total",
+        "Inbox, 8 unread messages, 45 items",
+        "Inbox, 8 unread messages, selected",
+        "Inbox • 8",
+        "Inbox, folder",
+        "Inbox 8 unread, 120 total",
+    ] {
+        app(
+            &mut b,
+            &format!("folders[0].setAttribute('aria-label','{label}')"),
+        );
+        let st = inbox(&mut b, json!({"action":"status"})).unwrap();
+        assert_eq!(st["view"]["folder"], "inbox", "{label}");
+        assert_eq!(st["view"]["tab"], "focused");
+        let (page, _) = b
+            .folder_operation(&Request::Folders { offset: 0 }, || Ok(()))
+            .unwrap();
+        assert_eq!(page["rendered_folders"], 33);
+        assert_eq!(page["unavailable"], 0);
+    }
+    let st = inbox(&mut b, json!({"action":"navigate","target":"other"})).unwrap();
+    assert_eq!(st["view"]["tab"], "other");
+    app(
+        &mut b,
+        "folders[0].setAttribute('aria-label','Inbox Project');",
+    );
+    assert_eq!(
+        inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["folder"],
+        "unknown"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn local_queries_only_match_visible_filtered_fields_before_limiting() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        list.firstChild.children[1].textContent='[EXT] Weekly update';
+        list.lastChild.children[1].textContent='Long '.repeat(60)+'Omitted';
+    "#,
+    );
+    for q in ["883355", "Omitted"] {
+        let p = b.headers("list", 1, Some(q.into())).unwrap();
+        assert_eq!(p["matched_rows"], 0);
+    }
+    for q in ["［EXT］", "[EXT]", "[redacted]"] {
+        assert_eq!(
+            b.headers("list", 1, Some(q.into())).unwrap()["matched_rows"],
+            1
+        );
+    }
+    let p = b.headers("list", 1, Some("weekly".into())).unwrap();
+    assert_eq!(p["matched_rows"], 2);
+    assert_eq!(p["more_rendered"], true);
+    let p = b.headers("list", 1, Some("sam".into())).unwrap();
+    assert_eq!(p["headers"][0]["sender"], "Sam Example");
+    let id = p["headers"][0]["id"].as_str().unwrap().to_string();
+    assert!(
+        b.data(Request::Read { id, max_chars: 20 }).unwrap()["message"]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("The release")
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn local_filter_rechecks_rows_and_searches_across_internal_pages() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"{
+        for(let i=0;i<50;i++){
+            const copy=list.firstChild.cloneNode(true);
+            copy.dataset.convid='test-'+i;
+            copy.children[1].textContent=i===45?'Last match':'Different';
+            list.append(copy);
+        }
+    }"#,
+    );
+    let p = b.headers("list", 1, Some("last match".into())).unwrap();
+    assert_eq!(p["rendered_rows"], 54);
+    assert_eq!(p["matched_rows"], 1);
+    assert_eq!(p["headers"][0]["subject"], "Last match");
+    b.evaluate(
+        INSPECT,
+        json!({"action":"filter","offset":0,"limit":20,"batch":"trial"}),
+    )
+    .unwrap();
+    app(&mut b, "list.firstChild.children[1].textContent='Updated'");
+    for offset in [20, 40] {
+        b.evaluate(
+            INSPECT,
+            json!({"action":"filter","offset":offset,"limit":20,"batch":"trial"}),
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        b.evaluate(
+            INSPECT,
+            json!({"action":"list","matches":[0],"limit":1,"batch":"trial"})
+        ),
+        Err(Failure::MailNotReady)
+    );
+    let id = p["headers"][0]["id"].as_str().unwrap();
+    assert!(matches!(b.describe(id), Err(Failure::StaleId)));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn list_dates_use_complete_localized_values_without_guessing_an_order() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"
+        document.documentElement.lang='en-GB';
+        const dates=[...list.querySelectorAll('.qq2gS')];
+        dates[0].title='18/12/2026 13:25';
+        dates[1].title='Friday'; dates[1].textContent='18 December 2026 13:26';
+        dates[2].outerHTML='<time datetime="2026-01-02T09:30:00">Friday</time>';
+        dates[3].title='Unread'; dates[3].setAttribute('aria-label','12/01/2026 10:00');
+    "#,
+    );
+    let page = b.headers("list", 10, None).unwrap();
+    assert_eq!(page["order"], "newest_first");
+    assert_eq!(page["headers"][0]["date_time"], "2026-12-18T13:26:00");
+    assert_eq!(page["headers"][1]["date_time"], "2026-12-18T13:25:00");
+    assert_eq!(page["headers"][2]["date_time"], "2026-01-12T10:00:00");
+    assert_eq!(page["headers"][3]["date_time"], "2026-01-02T09:30:00");
+    app(
+        &mut b,
+        "document.documentElement.lang='en';dates[0].title='29/02/2025 13:25'",
+    );
+    let page = b.headers("list", 10, None).unwrap();
+    assert_eq!(page["order"], "outlook");
+    assert!(page["headers"][0]["date_time"].is_null());
+    assert!(page["headers"][3]["date_time"].is_null());
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn sent_recipients_are_separate_and_conflicting_senders_are_unknown() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"{
+        const s=list.firstChild.firstChild;
+        s.dataset.testid='sender';
+        const extra=s.cloneNode(true); extra.textContent='Other'; s.after(extra);
+    }"#,
+    );
+    let p = b.headers("list", 1, None).unwrap();
+    assert!(p["headers"][0]["sender"].is_null());
+    b.change_view(Destination::Sent, || Ok(())).unwrap();
+    app(
+        &mut b,
+        r#"{
+        const recipient=list.firstChild.firstChild;
+        recipient.dataset.testid='recipient-name';
+        recipient.title='private@example.invalid';
+    }"#,
+    );
+    let p = b.headers("list", 1, Some("Sam".into())).unwrap();
+    assert!(p["headers"][0]["sender"].is_null());
+    assert_eq!(p["headers"][0]["recipient"], "Sam Example");
+    assert!(!p.to_string().contains("private@"));
+    let id = p["headers"][0]["id"].as_str().unwrap();
+    app(&mut b, "list.firstChild.firstChild.textContent='Changed'");
+    assert!(matches!(b.describe(id), Err(Failure::StaleId)));
+}

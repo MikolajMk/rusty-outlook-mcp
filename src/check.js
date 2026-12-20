@@ -58,7 +58,7 @@ async function inspect(request, demo) {
       const text = el.innerText.trim();
       return folder
         ? /^(this folder is empty|nothing in here|no messages|ten folder jest pusty|brak wiadomości)[.!]?$/i.test(text)
-        : /^(no results( found)?|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(text);
+        : /^(no results( found)?|no matching messages|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(text);
     });
   const results = () => /\/(?:mail|owa)\/(?:[^/]+\/)?search(?:\/|$)/i.test(location.pathname) ||
     [...document.querySelectorAll('[role=heading],h1,h2,h3,[role=listbox][aria-label],button[aria-label],[role=button][aria-label]')]
@@ -80,10 +80,38 @@ async function inspect(request, demo) {
   };
   const controls = selector => [...document.querySelectorAll(selector)].filter(el =>
     outsideMail(el) && !el.closest('[role=listbox],[role=menu],a[href],[role=link]'));
-  const label = el => (el.getAttribute('aria-label') || el.innerText || '').trim().toLowerCase();
-  const withoutBadge = name => name.replace(/(?:\s*\(\d+\)|[,\s]+\d+\s+(?:unread(?: (?:items?|messages?))?|nieprzeczytan(?:a|e|ych)(?: wiadomoś(?:ć|ci))?)|\n\s*\d+)$/i,'').trim();
+  const folderText = el => {
+    // Painted text owned by this row only. Never copy titles, account
+    // headings, badges, child labels or text from a menu.
+    const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+    let name = '';
+    for (let node; (node = walker.nextNode()) && name.length <= 256;) {
+      const container = node.parentElement;
+      if (container.closest('[role=treeitem]') === el && visible(container) &&
+          !container.closest('button,a,[role=button],[role=img],[role=menu],[data-testid*=count i]'))
+        name += node.data.slice(0,257);
+    }
+    return name.trim().replace(/\s+/g,' ');
+  };
+  // Remove only complete Outlook counters. A bare count needs a separate
+  // painted name so user folders such as "Archive 2025" stay distinct.
+  const withoutBadge = name => {
+    if (name.length > 256) return name;
+    const suffix = /(?:\s*\(\d[\d,. ]{0,15}\)|\n\s*\d+|[,\s•]+\d[\d,. ]{0,15}\s+(?:unread(?: (?:items?|messages?|emails?))?|new(?: messages?)?|total(?: items?| messages?)?|items?|messages?|nieprzeczytan(?:a|e|ych)(?: wiadomoś(?:ć|ci))?))$/i;
+    let value = name.replace(/,\s*(?:selected|wybrano)$/i,'').trim();
+    for (let i=0;i<2;++i) value = value.replace(suffix,'').trim();
+    return value;
+  };
+  const controlName = el => {
+    const painted = el.matches('[role=treeitem]') ? folderText(el) : el.innerText;
+    const name = withoutBadge((el.getAttribute('aria-label') || painted || '').trim().toLowerCase());
+    if (name.length > 256) return '';
+    const counted = /^(.+?)(?:[,\s•]+\d+|,\s*folder)$/.exec(name);
+    if (counted && counted[1] === withoutBadge(painted.trim().toLowerCase())) return counted[1];
+    return name;
+  };
   const tabName = el => {
-    const name = withoutBadge(label(el));
+    const name = controlName(el).replace(/[,\s•]+\d+$/,'');
     if (/^(focused|priorytetowe)$/.test(name)) return 'focused';
     if (/^(other|inne)$/.test(name)) return 'other';
     return null;
@@ -107,20 +135,22 @@ async function inspect(request, demo) {
     return shell(panel) && !panel.closest('[role=option]') ? panel : null;
   };
   const folderName = el => {
-    const name = withoutBadge(label(el));
+    const name = controlName(el);
     if (['inbox','skrzynka odbiorcza','odebrane'].includes(name)) return 'inbox';
-    // Some themes append a bare count to the accessible label. Require
-    // a separate painted name so custom names like "Archive 2025" survive.
-    if (/^(inbox|skrzynka odbiorcza|odebrane)[,\s]+\d+$/.test(name) &&
-        ['inbox','skrzynka odbiorcza','odebrane'].includes(withoutBadge(el.innerText.trim().toLowerCase())))
-      return 'inbox';
     if (['sent items','sent','elementy wysłane','wysłane'].includes(name)) return 'sent';
     if (['archive','archiwum'].includes(name)) return 'archive';
     return 'unknown';
   };
   const folderItems = () => controls('[role=tree] [role=treeitem]');
-  const selectedFolders = () => controls('[role=tree] [role=treeitem][aria-selected=true]');
-  const folderKey = el => el.getAttribute('data-folderid') || el.getAttribute('data-folder-id');
+  const folderSelected = el => el.getAttribute('aria-selected') === 'true' ||
+    (!el.hasAttribute('aria-selected') && el.matches('[aria-current=true],[aria-current=page]'));
+  const selectedFolders = () => folderItems().filter(folderSelected);
+  const folderKey = el => {
+    const a = el.getAttribute('data-folderid'), b = el.getAttribute('data-folder-id');
+    if (a !== null && b !== null && a !== b) return null;
+    const value = a ?? b;
+    return value?.trim() ? value : null;
+  };
   const folderContext = () => JSON.stringify(selectedFolders().map(folderKey));
   const currentView = () => {
     const search_active = results();
@@ -128,6 +158,8 @@ async function inspect(request, demo) {
     const part = location.pathname.match(/^\/(?:mail|owa)\/(?:[^/]+\/)?(inbox|sentitems|archive)(?:\/|$)/i)?.[1]?.toLowerCase();
     const route = part === 'sentitems' ? 'sent' : part;
     const selected = selectedFolders();
+    if (selected.some(el => el.matches('[data-folderid],[data-folder-id]') && !folderKey(el)))
+      return {folder:'unknown',tab:'unknown',search_active};
     if (selected.some(el => folderKey(el) && folderName(el) === 'unknown')) {
       return {folder:!route && selected.length === 1 ? 'custom' : 'unknown',tab:'unknown',search_active};
     }
@@ -150,6 +182,7 @@ async function inspect(request, demo) {
     return {state:(list || emptySearch) && (hasSearch || hasFolders) ? 'mail_list' : 'unconfirmed',
       search:hasSearch, folders:hasFolders, list, rendered_rows, view};
   };
+  if (action !== 'filter' && action !== 'list') delete globalThis.outlookFilter;
   if (action === 'status') return observe();
   if (observe().state !== 'mail_list' && action !== 'navigate') return fail('mail_not_ready');
 
@@ -160,30 +193,41 @@ async function inspect(request, demo) {
   };
   // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
   // form values or common quoted reply blocks. Bound work even for deep mail.
+  const replySeparator = '[id="divRplyFwdMsg" i],[id="x_divRplyFwdMsg" i]';
+  const quotes = 'blockquote,.gmail_quote,' + replySeparator;
   const plain = (root, cap) => {
     if (!visible(root)) return null;
     const exclude = 'script,style,template,noscript,svg,iframe,object,form,input,button,textarea,select,' +
-      '[contenteditable=true],blockquote,#divRplyFwdMsg,.gmail_quote,[data-testid=preview]';
-    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
-    let node = root;
-    let text = '';
-    let count = 0;
+      '[contenteditable=true],[role=dialog],blockquote,.gmail_quote,[data-testid=preview]';
+    const blocks = new WeakSet();
+    let node = root, text = '', count = 0;
+    const line = () => { if (text && !text.endsWith('\n')) text += '\n'; };
     while (node && text.length <= cap * 2) {
       if (++count > 16000) return null;
       if (node.nodeType === Node.ELEMENT_NODE) {
+        // Outlook's separator precedes the quoted text, which is often
+        // spread across the following siblings, even outside its parent.
+        if (node.matches(replySeparator)) break;
         const style = getComputedStyle(node);
-        if (node.matches(exclude) || !visible(node) || parseFloat(style.fontSize) === 0 ||
-            style.color === 'rgba(0, 0, 0, 0)' || style.webkitTextFillColor === 'rgba(0, 0, 0, 0)') {
-          while (node && !walker.nextSibling()) node = walker.parentNode();
-          node = node && walker.currentNode;
-          continue;
+        if (!node.matches(exclude) && visible(node) && parseFloat(style.fontSize) !== 0 &&
+            style.color !== 'rgba(0, 0, 0, 0)' && style.webkitTextFillColor !== 'rgba(0, 0, 0, 0)') {
+          if (node.tagName === 'BR') text += '\n';
+          if (['block','list-item','table-row','table'].includes(style.display)) {
+            blocks.add(node);
+            line();
+          }
+          if (style.display === 'table-cell' && text && !/\s$/.test(text)) text += ' ';
+          if (node.firstChild) { node = node.firstChild; continue; }
         }
-        if (node.tagName === 'BR' || ['block','list-item','table-row'].includes(style.display))
-          text += '\n';
-      } else {
+      } else if (node.nodeType === Node.TEXT_NODE) {
         text += node.data.slice(0, cap * 2 + 2);
       }
-      node = walker.nextNode();
+      while (node) {
+        if (blocks.has(node)) line();
+        if (node === root) { node = null; break; }
+        if (node.nextSibling) { node = node.nextSibling; break; }
+        node = node.parentNode;
+      }
     }
     return Array.from(text.trim()).slice(0, cap).join('') || null;
   };
@@ -211,29 +255,41 @@ async function inspect(request, demo) {
   };
   const subjectSelector = '[data-testid=subject], .TtcXM';
   const dateSelector = '[data-testid=date], .qq2gS';
-  const senderField = (row, subject) => {
+  const recipientSelector = '[data-testid=recipient],[data-testid=recipient-name],[data-testid=to-recipients],[data-testid=message-recipient]';
+  const addressField = (row, subject, sent, recipient = false) => {
     const excluded = subjectSelector + ', ' + dateSelector + ', [data-testid*=preview i], ' +
       '[data-testid*=snippet i], [role=button], button, a, [role=img], [role=checkbox], [role=menuitem]';
     const safe = el => shell(el) && !el.closest(excluded) && !el.querySelector(excluded);
-    const explicit = [...row.querySelectorAll('[data-testid=sender], [data-testid=sender-name]')].find(safe);
-    if (explicit) return explicit;
-    if (!subject) return null;
-    // Outlook nests the display name in the first header line. Only use
-    // painted text before the subject. Titles may contain a private address.
-    const candidates = [...row.querySelectorAll('span[title], div[title]')].filter(el =>
+    const selector = recipient ? recipientSelector :
+      '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
+    const explicit = [...row.querySelectorAll(selector)].filter(safe);
+    if (explicit.length) return explicit.length === 1 ? explicit[0] : null;
+    // A generic display name in Sent does not establish a sender or recipient.
+    if (!subject || sent || recipient) return null;
+    const candidates = [...row.querySelectorAll('span[title], div[title], bdi[title]')].filter(el =>
       (el.compareDocumentPosition(subject) & Node.DOCUMENT_POSITION_FOLLOWING) &&
       !el.contains(subject) && !el.querySelector('[title]') && safe(el) &&
+      !el.closest(recipientSelector) && !el.querySelector(recipientSelector) &&
       [...el.children].every(child => child.matches('span,bdi,b,strong')) && plain(el, 712));
     return candidates.length === 1 ? candidates[0] : null;
   };
-  const dateField = row => [...row.querySelectorAll('[data-testid=date], .qq2gS[title]')]
-    .find(el => visible(el) && !el.closest('[data-testid*=preview i],[data-testid*=snippet i],a,button'));
-  // Parse only complete, unambiguous dates from the painted date control.
-  // Never copy a tooltip, infer a year or parse arbitrary prose with Date.parse.
+  const dateField = row => {
+    const matches = [...row.querySelectorAll(dateSelector + ',[data-testid=message-date],time[datetime]')]
+      .filter(el => shell(el) && !el.closest('[data-testid*=preview i],[data-testid*=snippet i],a,button') &&
+        !el.querySelector('[data-testid*=preview i],[data-testid*=snippet i]'));
+    const leaves = matches.filter(el => !matches.some(other => el !== other && el.contains(other)));
+    return leaves.length === 1 ? leaves[0] : null;
+  };
+  // Only a complete timestamp can cross the boundary. Never return an
+  // attribute or infer a year. A short tooltip may hide a complete date.
   const timestamp = el => {
     if (!el) return null;
-    const raw = el.getAttribute('datetime') || el.getAttribute('title') || el.innerText || '';
-    return parseTimestamp(raw);
+    for (const raw of [el.getAttribute('datetime'),el.getAttribute('title'),el.innerText,el.getAttribute('aria-label')]) {
+      if (!raw || raw.length > 100) continue;
+      const parsed = displayTimestamp(raw.trim().replace(/\s+/g,' '));
+      if (parsed) return parsed;
+    }
+    return null;
   };
   const parseTimestamp = raw => {
     if (raw.length > 100) return null;
@@ -248,9 +304,10 @@ async function inspect(request, demo) {
     const parts = iso || pl || us;
     const y = +(iso ? parts[1] : parts[3]);
     const month = (us ? parts[1] : parts[2]).toLowerCase();
-    const names = us ? ['january','february','march','april','may','june','july','august','september','october','november','december'] :
-      ['stycznia','lutego','marca','kwietnia','maja','czerwca','lipca','sierpnia','września','października','listopada','grudnia'];
-    const m = +month || 1 + names.findIndex(name => name === month || (us && name.slice(0,3) === month));
+    const english = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+    const polish = ['stycznia','lutego','marca','kwietnia','maja','czerwca','lipca','sierpnia','września','października','listopada','grudnia'];
+    const m = +month || (1 + english.findIndex(name => name === month || name.slice(0,3) === month)) ||
+      (pl ? 1 + polish.indexOf(month) : 0);
     const d = +(iso ? parts[3] : us ? parts[2] : parts[1]);
     let h = +parts[4];
     const min = +parts[5], sec = +(iso?.[6] || 0);
@@ -266,13 +323,36 @@ async function inspect(request, demo) {
     const zoned = new Date(local + iso[8]);
     return Number.isFinite(zoned.getTime()) ? zoned.toISOString().slice(0,19) + fraction + 'Z' : null;
   };
-  const header = row => {
+  const displayTimestamp = value => {
+    const known = parseTimestamp(value);
+    if (known) return known;
+    // A numeric date can be day-first or month-first. Accept only the
+    // order established by the locale or by an impossible month number.
+    const parts = /^(?:\p{L}{2,12}\.?,? )?(\d{1,2})\/(\d{1,2})\/(\d{4}),? (\d{1,2}):(\d{2})(?: ([AP]M))?$/iu.exec(value);
+    if (!parts) return null;
+    const [,a,b,year,hour,minute,period] = parts;
+    const lang = document.documentElement.lang;
+    const monthFirst = +b > 12 || (+a <= 12 && /^en-US$/i.test(lang));
+    const dayFirst = +a > 12 || (+b <= 12 && /^(en-(GB|IE|AU|NZ)|pl(-PL)?)$/i.test(lang));
+    if (monthFirst === dayFirst) return null;
+    const [day, month] = dayFirst ? [a,b] : [b,a];
+    let h = +hour;
+    if (period) {
+      if (h < 1 || h > 12) return null;
+      h = h % 12 + (period.toUpperCase() === 'PM' ? 12 : 0);
+    }
+    return parseTimestamp(day + '.' + month + '.' + year + ' ' + h + ':' + minute);
+  };
+  const header = (row, view = currentView()) => {
     const subject = row.querySelector(subjectSelector);
-    const sender = senderField(row, subject);
+    const sent = view.folder === 'sent';
+    const sender = addressField(row, subject, sent);
+    const recipient = sent && addressField(row, subject, true, true);
     const date = dateField(row);
     // Never use the complete row or aria-label: they can include a preview.
     return {
       sender: plain(sender, 712),
+      ...(recipient ? {recipient:plain(recipient, 712)} : {}),
       subject: plain(subject, 762),
       date: plain(date, 612), date_time: timestamp(date)
     };
@@ -290,7 +370,7 @@ async function inspect(request, demo) {
     const view = currentView();
     const context = folderContext();
     const headers = dated.slice(0, limit).map(({row}, i) => {
-      const fields = header(row);
+      const fields = header(row,view);
       const ref = key(row) && (fields.subject || fields.sender) ? batch + '-' + i : null;
       if (ref) handles.set(ref, {
         row, convid: convKey(row), itemid: itemKey(row),
@@ -317,74 +397,81 @@ async function inspect(request, demo) {
   const folderHandles = globalThis.outlookFolders ??= new Map();
   if (['folders','folder_info','open_folder'].includes(action)) {
     const tree = () => {
-      const items = folderItems();
-      const recognized = new Set(items.filter(el => folderName(el) !== 'unknown')
+      const shown = new Set(folderItems());
+      const recognized = new Set([...shown].filter(el => folderName(el) !== 'unknown')
         .map(el => el.closest('[role=tree]')));
-      const entries = [];
-      const counts = new Map();
-      const stack = [];
-      let previousTree;
-      let collapsed = 0, unavailable = 0;
-      for (const el of items) {
-        const owner = el.closest('[role=tree]');
-        if (!recognized.has(owner)) { unavailable++; continue; }
-        if (previousTree !== owner) stack.length = 0;
-        previousTree = owner;
-        const closed = el.getAttribute('aria-expanded') === 'false';
-        if (closed) collapsed++;
-        // Use the row's painted label only. Descendant folder names, title
-        // attributes and account headings must not become path components.
-        const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-        let name = '';
-        for (let node; (node = walker.nextNode()) && name.length <= 256;) {
-          const parent = node.parentElement;
-          if (parent.closest('[role=treeitem]') === el && visible(parent) &&
-              !parent.closest('button,a,[role=button],[role=img],[data-testid*=count i]'))
-            name += node.data.slice(0,257);
+      const entries = [], counts = new Map(), keys = new Map();
+      // Compare display-equivalent paths, but revalidate exact names and
+      // private keys independently when the handle is used.
+      const displayPath = path => JSON.stringify(path.map(name =>
+        name.normalize('NFKC').replaceAll('<','‹').replaceAll('>','›').toLowerCase()));
+      const rejected = {unrecognized_tree:0, incomplete_path:0, missing_key:0, missing_label:0, unavailable_control:0};
+      let collapsed = 0;
+      // Preserve holes in flat ARIA trees. Even a hidden or disabled row
+      // ends its preceding sibling's branch. It cannot supply an ancestor.
+      for (const owner of document.querySelectorAll('[role=tree]')) {
+        const stack = [];
+        for (const el of owner.querySelectorAll('[role=treeitem]')) {
+          if (el.closest('[role=tree]') !== owner) continue;
+          const parent = el.parentElement.closest('[role=treeitem]');
+          const explicit = el.getAttribute('aria-level');
+          const depth = parent ? stack.findIndex(node => node.el === parent) + 1 : 0;
+          const level = explicit === null ? depth + 1 : Number(explicit);
+          if (!Number.isInteger(level) || level < 1 || level > 8) {
+            stack.length = 0;
+            if (shown.has(el)) rejected.incomplete_path++;
+            continue;
+          }
+          if (stack.length >= level) stack.length = level - 1;
+          if (!shown.has(el)) continue;
+          if (!recognized.has(owner)) { rejected.unrecognized_tree++; continue; }
+          const closed = el.getAttribute('aria-expanded') === 'false';
+          if (closed) collapsed++;
+          if (stack.length !== level - 1 || (parent && (!depth || level !== depth + 1)) ||
+              stack.some(node => node.closed)) { rejected.incomplete_path++; continue; }
+          const builtin = folderName(el) !== 'unknown';
+          const key = folderKey(el);
+          if (!key) { if (!builtin) rejected.missing_key++; continue; }
+          if (el.matches('[disabled],[aria-disabled=true]') || el.closest('a,form,[role=button]')) {
+            rejected.unavailable_control++; continue;
+          }
+          const name = folderText(el);
+          if (!name || name.length > 256) { rejected.missing_label++; continue; }
+          stack.push({el,key,name,closed});
+          keys.set(key,(keys.get(key) || 0) + 1);
+          if (builtin) continue;
+          if (!el.matches('[aria-selected=true],[aria-selected=false],[aria-current=true],[aria-current=page]')) {
+            rejected.unavailable_control++; continue;
+          }
+          const path = stack.map(node => node.name);
+          const identity = displayPath(path);
+          counts.set(identity, (counts.get(identity) || 0) + 1);
+          entries.push({el,key,path,identity,chain:stack.slice(),collapsed:closed,selected:folderSelected(el)});
         }
-        name = name.trim().replace(/\s+/g,' ');
-        const key = folderKey(el);
-        let level = Number(el.getAttribute('aria-level'));
-        if (!level) {
-          level = 1;
-          for (let p = el.parentElement.closest('[role=treeitem]'); p; p = p.parentElement.closest('[role=treeitem]'))
-            level++;
-        }
-        if (!Number.isInteger(level) || level < 1 || level > 8) {
-          stack.length = 0; unavailable++; continue;
-        }
-        stack.length = level - 1;
-        const segment = key && name.length <= 256 ? name : '';
-        stack.push(segment);
-        if (folderName(el) !== 'unknown') continue;
-        if (!segment || !el.matches('[aria-selected]') ||
-            el.matches('[disabled],[aria-disabled=true]') || el.closest('a,form,[role=button]')) {
-          unavailable++; continue;
-        }
-        const path = stack.filter(Boolean);
-        const identity = JSON.stringify(path);
-        counts.set(identity, (counts.get(identity) || 0) + 1);
-        entries.push({el,key,path,identity,collapsed:closed,selected:el.getAttribute('aria-selected') === 'true'});
       }
-      return {entries,counts,collapsed,unavailable};
+      const unique = entry => counts.get(entry.identity) === 1 && entry.chain.every(node => keys.get(node.key) === 1);
+      const unavailable = Object.values(rejected).reduce((sum,n) => sum+n,0);
+      return {entries,unique,collapsed,unavailable,rejected};
     };
+    const samePath = (a,b) => a.identity === b.identity &&
+      a.chain.every((node,i) => node.key === b.chain[i].key && node.name === b.chain[i].name);
     const info = (entry,folder_id) => ({folder_id,path:entry.path,selected:entry.selected,collapsed:entry.collapsed});
-    const {entries,counts,collapsed,unavailable} = tree();
+    const {entries,unique,collapsed,unavailable,rejected} = tree();
     if (action === 'folders') {
       folderHandles.clear();
       const page = entries.slice(request.offset,request.offset+limit).map((entry,i) => {
-        if (counts.get(entry.identity) !== 1) return info(entry,null);
+        if (!unique(entry)) return info(entry,null);
         const ref = batch + '-f' + i;
         folderHandles.set(ref,{...entry,href:location.href,created:performance.now()});
         return info(entry,ref);
       });
-      return {entries:page,total:entries.length,collapsed,unavailable};
+      return {entries:page,total:entries.length,collapsed,unavailable,rejected};
     }
     const saved = folderHandles.get(id);
     const matches = saved && entries.filter(entry => entry.key === saved.key);
     if (!saved || busy() || saved.href !== location.href || performance.now()-saved.created >= 120000 ||
-        matches.length !== 1 || matches[0].el !== saved.el || matches[0].identity !== saved.identity ||
-        counts.get(saved.identity) !== 1) return fail('stale_folder');
+        matches.length !== 1 || !unique(matches[0]) || !samePath(saved,matches[0]) ||
+        saved.chain.some((node,i) => node.el !== matches[0].chain[i].el)) return fail('stale_folder');
     if (action === 'folder_info') return info(matches[0],id);
     folderHandles.clear();
     clearHandles();
@@ -398,9 +485,12 @@ async function inspect(request, demo) {
       const status = observe();
       const current = rows();
       const selected = selectedFolders();
+      const now = tree();
+      const destination = now.entries.find(entry => entry.selected && entry.key === saved.key);
       const marker = !current.length && emptyResult(true);
       if (busy() || status.state !== 'mail_list' || status.view.search_active || status.view.folder !== 'custom' ||
-          selected.length !== 1 || folderKey(selected[0]) !== saved.key ||
+          selected.length !== 1 || !destination || selected[0] !== destination.el ||
+          !now.unique(destination) || !samePath(saved,destination) ||
           (current.length ? before && sameMail(before,current) : !marker || (change && marker === oldEmpty))) {
         candidate = null;
         return null;
@@ -462,17 +552,32 @@ async function inspect(request, demo) {
     });
     return confirmed || fail('navigation_unconfirmed');
   }
-  if (action === 'list') {
+  if (action === 'list' || action === 'filter') {
+    // Rust applies the same privacy policy as the public header response.
+    // Keep an immutable row binding while it filters bounded header pages.
+    const pending = globalThis.outlookFilter;
+    delete globalThis.outlookFilter;
     clearHandles();
     if (busy()) return fail('mail_not_ready');
-    const needle = query?.toLowerCase();
     const all = rows();
     if (!all.length && !emptyResult(!results())) return fail('mail_not_ready');
-    return snapshot(all.filter(row => {
-      if (!needle) return true;
-      const {sender, subject} = header(row);
-      return [sender, subject].some(s => s?.toLowerCase().includes(needle));
-    }), all.length);
+    if (action === 'list' && !request.matches) return snapshot(all);
+    const view = currentView();
+    const context = JSON.stringify([location.href,view,folderContext()]);
+    const start = action === 'filter' && request.offset === 0;
+    const saved = start ? {batch,context,rows:capture(all),fields:[]} : pending;
+    if (!saved || saved.batch !== batch || saved.context !== context || !same(saved.rows,all))
+      return fail('mail_not_ready');
+    if (action === 'filter') {
+      if (saved.fields.length !== request.offset || all.length > 2048) return fail('mail_not_ready');
+      const headers = all.slice(request.offset, request.offset + limit).map(row => header(row,view));
+      saved.fields.push(...headers);
+      globalThis.outlookFilter = saved;
+      return {headers,total:all.length};
+    }
+    if (saved.fields.length !== all.length || all.some((row,i) =>
+        JSON.stringify(header(row,view)) !== JSON.stringify(saved.fields[i]))) return fail('mail_not_ready');
+    return snapshot(request.matches.map(i => all[i]), all.length);
   }
   if (action === 'search') {
     folderHandles.clear();
@@ -549,7 +654,6 @@ async function inspect(request, demo) {
   folderHandles.clear();
   globalThis.outlookSearch = undefined;
   const opening = !selected(item.row);
-  const quotes = 'blockquote,#divRplyFwdMsg,.gmail_quote';
   const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form,' + quotes;
   const paneRoots = () => [...document.querySelectorAll(readingPane)]
     .filter(el => !el.closest(bodySelector + ',' + excluded) && !el.parentElement?.closest(readingPane));
@@ -559,6 +663,7 @@ async function inspect(request, demo) {
 
   const articleSelector = 'article,[role=article],[role=listitem]';
   const replyBoundary = [...itemAttrs, ...messageAttrs].map(name => '[' + name + ']').join(',');
+  const conversationBoundary = convAttrs.map(name => '[' + name + ']').join(',');
   const replySender = '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
   const replySubject = subjectSelector + ',[data-testid=message-subject],[itemprop=headline]';
   const replyDate = dateSelector + ',time[datetime],[data-testid=message-date],[itemprop=dateSent]';
@@ -801,29 +906,9 @@ async function inspect(request, demo) {
     return matches.length === 1 ? approved : null;
   };
 
-  const replyTimestamp = value => {
-    const known = parseTimestamp(value);
-    if (known) return known;
-    // A numeric date can be day-first or month-first. Accept only the
-    // order established by the locale or by an impossible month number.
-    const parts = /^(?:\p{L}{2,12}\.?,? )?(\d{1,2})\/(\d{1,2})\/(\d{4}),? (\d{1,2}):(\d{2})(?: ([AP]M))?$/iu.exec(value);
-    if (!parts) return null;
-    const [,a,b,year,hour,minute,period] = parts;
-    const lang = document.documentElement.lang;
-    const monthFirst = +b > 12 || (+a <= 12 && /^en-US$/i.test(lang));
-    const dayFirst = +a > 12 || (+b <= 12 && /^(en-(GB|IE|AU|NZ)|pl(-PL)?)$/i.test(lang));
-    if (monthFirst === dayFirst) return null;
-    const [day, month] = dayFirst ? [a,b] : [b,a];
-    let h = +hour;
-    if (period) {
-      if (h < 1 || h > 12) return null;
-      h = h % 12 + (period.toUpperCase() === 'PM' ? 12 : 0);
-    }
-    return parseTimestamp(day + '.' + month + '.' + year + ' ' + h + ':' + minute);
-  };
   const isDisplayDate = value => {
     const clock = /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu;
-    return value && value.length <= 100 && (replyTimestamp(value) || clock.test(value));
+    return value && value.length <= 100 && (displayTimestamp(value) || clock.test(value));
   };
   const displayDates = before => {
     const times = new Set();
@@ -870,7 +955,9 @@ async function inspect(request, demo) {
       el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING);
     const allHeadings = leading(headingSelector);
     const leafHeadings = allHeadings.filter(el => !allHeadings.some(other => other !== el && el.contains(other)));
-    const headers = leading('header');
+    const sections = leading('header,[data-testid=message-header],[data-testid=messageHeader]');
+    const headers = sections.filter(el => el.matches('header') ||
+      !sections.some(other => other.matches('header') && (el.contains(other) || other.contains(el))));
     const {labels, inRecipient} = splitHeading(leafHeadings, leading(contactSelector));
     if (labels.length > 1 || headers.length > 1 ||
         (headers.length && labels.length && !headers[0].contains(labels[0]))) {
@@ -885,9 +972,15 @@ async function inspect(request, demo) {
     }
     const heading = labels[0];
     const header = headers[0] || heading;
-    if (!header) return reject('no_leading_header');
     const before = selector => leading(selector).filter(el => !inRecipient(el));
     const explicit = replyHeader(c, before);
+    if (!header) {
+      // Some layouts use individually marked fields instead of a header
+      // element. Require all three in the same single-message article.
+      if (c.article && owner.contains(c.article) && explicit?.sender && explicit.subject &&
+          explicit.date_time && before(headerMarkers).every(el => c.article.contains(el))) return explicit;
+      return reject('no_leading_header');
+    }
     const contacts = before(contactSelector);
     if (!(explicit && c.article && owner.contains(c.article) && c.article.contains(header))) {
       if (!contacts.length) return reject('no_contact_control');
@@ -903,16 +996,15 @@ async function inspect(request, demo) {
       if (times.length > 1) return reject('competing_dates');
       if (times.length === 1) {
         fields.date = times[0];
-        fields.date_time = replyTimestamp(fields.date);
+        fields.date_time = displayTimestamp(fields.date);
       }
     }
     if (fields.sender || fields.subject || fields.heading || fields.date_time) return fields;
     return reject(fields.date ? 'only_partial_date' : 'no_display_label');
   };
 
-  // Bind to the exact DOM objects, not a row index, Outlook's generated
-  // element IDs or a digest of mail content. Invalidate even on a transient
-  // replacement followed by restoration of the original text or nodes.
+  // Bind to the exact DOM objects. Even a transient replacement followed
+  // by restoration of the original text or nodes invalidates a choice.
   const watchPane = (root, replies, fields) => {
     let active = true;
     const stop = () => {
@@ -925,7 +1017,17 @@ async function inspect(request, demo) {
         handles.clear();
       }
     };
-    const observer = new MutationObserver(stop);
+    // A window focus change can restyle the pane. Ignore only chrome
+    // decoration outside mail content. All members, labels and visibility
+    // are independently verified again at read time.
+    const changed = records => records.some(r => {
+      if (r.type === 'attributes' && r.attributeName === 'class' && r.target === root) return false;
+      if (r.type === 'childList' && r.target.matches('header') && !r.target.closest(bodySelector) &&
+          [...r.addedNodes, ...r.removedNodes].every(el => el instanceof HTMLButtonElement &&
+            !el.hasChildNodes() && !el.attributes.length)) return false;
+      return true;
+    });
+    const observer = new MutationObserver(records => { if (changed(records)) stop(); });
     const path = new WeakSet();
     const removed = records => records.some(r => [...r.removedNodes].some(el => path.has(el)));
     const ancestors = new MutationObserver(records => { if (removed(records)) stop(); });
@@ -936,7 +1038,7 @@ async function inspect(request, demo) {
     const timer = setTimeout(stop, 120000);
     const members = new Map(replies.map((c, i) => [c.body, {owner:c.owner, fields:fields[i]}]));
     const guard = {root, stop, members, valid:() => {
-      if (active && (!root.isConnected || observer.takeRecords().length || removed(ancestors.takeRecords()))) stop();
+      if (active && (!root.isConnected || changed(observer.takeRecords()) || removed(ancestors.takeRecords()))) stop();
       return active;
     }};
     observer.observe(root, {attributes:true, characterData:true, childList:true, subtree:true});
@@ -1047,12 +1149,26 @@ async function inspect(request, demo) {
         JSON.stringify(replyHeader(chosen)) !== JSON.stringify(choice.fields)))
       return pending('binding_mismatch');
     const painted = el => visible(el) && !el.closest(quotes);
-    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > (pinned ? 0 : 1))
-      return conflict('nested_bodies');
-    if ([...body.querySelectorAll(replyBoundary)].some(el => painted(el) &&
+    if ([...body.querySelectorAll(replyBoundary + ',' + conversationBoundary)].some(el => painted(el) &&
         ((el.matches('[data-itemid],[data-item-id]') && itemKey(el) !== itemid) ||
+         (el.matches(conversationBoundary) && convKey(el) !== convid) ||
          (el.matches('[data-messageid],[data-message-id]') && attrKey(el, messageAttrs) !== messageid))))
       return conflict('nested_item');
+    const nested = [...body.querySelectorAll(bodySelector)].filter(painted);
+    if (nested.length) {
+      // An Outlook label can wrap a single role=document. Any independent
+      // text, sibling element or second message boundary is ambiguous.
+      let child = nested[0];
+      if (pinned || nested.length !== 1 || !body.matches(bodyLabel + ',[data-testid=message-body]') ||
+          !child.matches('[role=document]') || child.matches(bodyLabel + ',[data-testid=message-body]'))
+        return conflict('nested_bodies');
+      while (child !== body) {
+        if ([...child.parentNode.childNodes].some(n => n !== child &&
+            (n.nodeType === Node.ELEMENT_NODE || (n.nodeType === Node.TEXT_NODE && n.data.trim()))))
+          return conflict('nested_bodies');
+        child = child.parentNode;
+      }
+    }
     if (body.closest('[aria-busy=true]')) return pending('busy');
     const bound = wantsItem || (!!item.convid && convid === item.convid);
     // Reusing a container is safe only with an explicit identity binding

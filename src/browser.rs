@@ -2,7 +2,7 @@
 //! unexpected fields, exception descriptions or Chrome identifiers to a client.
 use crate::pipe::{Chrome, Window};
 use crate::policy::{Access, Destination, Mode, Request, valid_id};
-use crate::privacy::clean;
+use crate::privacy::{clean, normalize};
 mod folders;
 mod review;
 pub(crate) use review::Review;
@@ -114,11 +114,20 @@ struct Headers {
     view: View,
     order: HeaderOrder,
 }
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FilterPage {
+    headers: Vec<Header>,
+    total: usize,
+}
+
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
     id: Option<String>,
     sender: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    recipient: Option<String>,
     subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     heading: Option<String>,
@@ -145,6 +154,7 @@ impl Header {
         let mut changed = false;
         for (field, cap) in [
             (&mut self.sender, 200),
+            (&mut self.recipient, 200),
             (&mut self.subject, 250),
             (&mut self.heading, 200),
             (&mut self.date, 100),
@@ -182,6 +192,7 @@ impl MessageChoices {
         let mut redacted = false;
         for (index, header) in self.choices.iter_mut().enumerate() {
             if header.id.as_ref() != Some(&format!("{batch}-{index}"))
+                || header.recipient.is_some()
                 || (!self.snapshot_bound
                     && (header.heading.is_some()
                         || (header.sender.is_none() && header.subject.is_none())))
@@ -485,8 +496,13 @@ impl Browser {
     }
 
     pub fn start(mode: Mode, headless: bool) -> Result<Self> {
-        let mut b = Self::blank(headless || mode == Mode::Demo, mode == Mode::Demo)
-            .map_err(|_| Failure::BrowserUnavailable)?;
+        let startup = Self::blank(headless || mode == Mode::Demo, mode == Mode::Demo);
+        // Avoid printing Chrome errors containing profile or filesystem paths.
+        #[cfg(test)]
+        if let Err(error) = &startup {
+            eprintln!("Chrome initialization failed ({:?})", error.kind());
+        }
+        let mut b = startup.map_err(|_| Failure::BrowserUnavailable)?;
         match mode {
             Mode::Menu | Mode::Http => return Err(Failure::AccessDenied),
             Mode::Ask => b.prepare_access()?,
@@ -801,12 +817,56 @@ impl Browser {
         }
     }
 
+    // Keep local matching on the same side of the privacy boundary as
+    // truncation and masking. Chrome rechecks the entire binding before
+    // creating any usable handles. No query is submitted to Outlook here.
+    fn local_matches(&mut self, batch: &str, query: &str) -> Result<Vec<usize>> {
+        // Even maximally escaped header fields must fit the private CDP frame.
+        const CHUNK: usize = 20;
+        let needle = normalize(query, false).to_lowercase();
+        let mut matches = Vec::new();
+        let mut offset = 0;
+        loop {
+            let raw = self.evaluate(
+                INSPECT,
+                json!({"action":"filter","batch":batch,"offset":offset,"limit":CHUNK}),
+            )?;
+            let page: FilterPage =
+                serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
+            if page.total > 2048
+                || offset > page.total
+                || page.headers.len() != (page.total - offset).min(CHUNK)
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            for mut header in page.headers {
+                header.filter()?;
+                if [&header.sender, &header.recipient, &header.subject]
+                    .into_iter()
+                    .flatten()
+                    .any(|value| normalize(value, false).to_lowercase().contains(&needle))
+                {
+                    matches.push(offset);
+                }
+                offset += 1;
+            }
+            if offset == page.total {
+                return Ok(matches);
+            }
+        }
+    }
+
     fn headers(&mut self, action: &str, limit: u8, query: Option<String>) -> Result<Value> {
         let batch = Uuid::new_v4().simple().to_string();
-        let raw = self.evaluate(
-            INSPECT,
-            json!({"action":action,"limit":limit,"query":query,"batch":batch}),
-        )?;
+        let mut request = json!({"action":action,"limit":limit,"batch":batch});
+        if let Some(q) = query {
+            if action == "list" {
+                request["matches"] = json!(self.local_matches(&batch, &q)?);
+            } else {
+                request["query"] = json!(q);
+            }
+        }
+        let raw = self.evaluate(INSPECT, request)?;
         let mut page: Headers =
             serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
         if page.matched_rows > page.rendered_rows
@@ -821,6 +881,9 @@ impl Browser {
         }
         let mut redacted = false;
         for header in &mut page.headers {
+            if header.recipient.is_some() && page.view.folder != Folder::Sent {
+                return Err(Failure::InvalidResponse);
+            }
             redacted |= header.filter()?;
         }
         Ok(

@@ -153,3 +153,118 @@ fn folder_controls_inside_mail_links_and_ambiguous_destinations_are_not_actionab
     );
     assert_eq!(page["filtered"], true);
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn incomplete_ancestry_never_reuses_a_sibling_or_promotes_a_child() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for change in [
+        "p.hidden=true",
+        "p.removeAttribute('data-folderid')",
+        "p.setAttribute('aria-expanded','false')",
+        "p.setAttribute('aria-disabled','true')",
+        "p.setAttribute('aria-level','0')",
+        "c.setAttribute('aria-level','3')",
+        "p.dataset.folderId='conflicting-key'",
+    ] {
+        consistency::app(
+            &mut b,
+            &format!(
+                r#"{{
+            const p=folders[5],c=folders[6];
+            p.hidden=false; p.dataset.folderid='south'; delete p.dataset.folderId;
+            p.setAttribute('aria-expanded','true'); p.removeAttribute('aria-disabled');
+            p.setAttribute('aria-level','1'); c.setAttribute('aria-level','2');
+            c.textContent='Unique southern leaf'; {change};
+        }}"#
+            ),
+        );
+        let page = list(&mut b, 0);
+        assert!(
+            !page.to_string().contains("Unique southern leaf"),
+            "{change}"
+        );
+        assert_eq!(
+            page["folders"][1]["path"],
+            json!(["Project North", "Alerts"])
+        );
+        assert!(page["unavailable"].as_u64().unwrap() >= 1);
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn replacing_a_parent_or_renaming_during_navigation_invalidates_the_destination() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let req = folder(&list(&mut b, 0)["folders"][3]["folder_id"]);
+    consistency::app(&mut b, "folders[5].dataset.folderid='replacement'");
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    let req = folder(&list(&mut b, 0)["folders"][3]["folder_id"]);
+    consistency::app(
+        &mut b,
+        "folders[6].addEventListener('click',()=>folders[5].textContent='Renamed')",
+    );
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::NavigationUnconfirmed)
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn equivalent_paths_and_duplicate_private_keys_have_no_handles() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        "folders[3].textContent='[Rule]'; folders[5].textContent='［Rule］'",
+    );
+    let p = list(&mut b, 0);
+    assert!(
+        p["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["folder_id"].is_null())
+    );
+    consistency::app(
+        &mut b,
+        "folders[3].textContent='Different'; folders[3].dataset.folderid=folders[5].dataset.folderid",
+    );
+    let p = list(&mut b, 0);
+    assert!(
+        p["folders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|h| h["folder_id"].is_null())
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn nested_inbox_uses_its_own_name_and_preserves_every_parent() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        r#"{
+        const inbox=folders[0];
+        inbox.dataset.folderid='stable-inbox';
+        inbox.innerHTML='Inbox<span data-testid="unread-count">18</span>';
+        folders[1].hidden=folders[2].hidden=true;
+        const group=document.createElement('div');group.setAttribute('role','group');
+        for (const i of [3,4]) folders[i].removeAttribute('aria-level');
+        group.append(folders[3]);folders[3].append(folders[4]);inbox.append(group);
+    }"#,
+    );
+    assert_eq!(b.status().unwrap().view.unwrap().folder, Folder::Inbox);
+    let p = list(&mut b, 0);
+    assert_eq!(
+        p["folders"][1]["path"],
+        json!(["Inbox", "Project North", "Alerts"])
+    );
+    assert!(p["folders"][1]["folder_id"].is_string());
+    assert_eq!(p["unavailable"], 0);
+}

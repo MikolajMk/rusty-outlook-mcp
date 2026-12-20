@@ -23,7 +23,8 @@ impl Entry {
                 return Err(Failure::InvalidResponse);
             }
             let safe = clean(segment, 120, false);
-            filtered |= safe.redacted || safe.truncated;
+            filtered |=
+                safe.redacted || safe.truncated || segment.chars().any(crate::privacy::invisible);
             *segment = safe.value;
         }
         // Never ask the owner to distinguish two destinations by a hidden
@@ -42,6 +43,17 @@ struct Page {
     total: u16,
     collapsed: u16,
     unavailable: u16,
+    rejected: Rejections,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Rejections {
+    unrecognized_tree: u16,
+    incomplete_path: u16,
+    missing_key: u16,
+    missing_label: u16,
+    unavailable_control: u16,
 }
 
 impl Browser {
@@ -80,7 +92,8 @@ impl Browser {
         let next = (end < usize::from(page.total)).then_some(end);
         Ok(
             json!({"folders":page.entries,"rendered_folders":page.total,"collapsed":page.collapsed,
-            "unavailable":page.unavailable,"next_offset":next,"scope":"rendered_tree_only",
+            "unavailable":page.unavailable,"unavailable_by_reason":page.rejected,
+            "next_offset":next,"scope":"rendered_tree_only",
             "filtered":filtered,"untrusted_content":true}),
         )
     }
