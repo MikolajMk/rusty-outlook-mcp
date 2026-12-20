@@ -355,6 +355,7 @@ fn changed_or_ambiguous_panes_never_reach_the_agent() {
             articles: Coverage::None,
             labelled_bodies: Coverage::None,
             header_markers: Coverage::None,
+            links: None,
         })
     };
     let mut b = Browser::start(Mode::Demo, true).unwrap();

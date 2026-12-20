@@ -593,15 +593,93 @@ async function inspect(request, demo) {
     if (!sender && !subject) return null;
     return {sender, subject, date:plain(date, 612), date_time:timestamp(date)};
   };
+  // Probe relationships only after a refusal. An ID on an arbitrary div,
+  // a nearby timestamp or a selected row alone cannot authorize a read.
+  const paneLinks = (root, row, candidates, coverage) => {
+    const route = location.pathname.match(/\/id\/([^/]+)\/?$/i);
+    let routeMatches = false;
+    let routeVariant = false;
+    if (route && item.convid) {
+      try {
+        const segment = decodeURIComponent(route[1]);
+        const normalize = value => value.replace(/-/g,'+').replace(/_/g,'/').replace(/=+$/,'');
+        routeMatches = segment === item.convid;
+        routeVariant = !routeMatches && normalize(segment) === normalize(item.convid);
+      }
+      catch { /* malformed URL segments are not evidence */ }
+    }
+    const uniqueId = el => !!el.id && el.id.length <= 512 &&
+      document.getElementById(el.id) === el && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1;
+    const refs = (el, attr) => (el.getAttribute(attr) || '').trim().split(/\s+/).filter(Boolean);
+    const controlsPane = refs(row,'aria-controls').some(id => {
+      const target = document.getElementById(id);
+      return target && uniqueId(target) && (target === root || (root.contains(target) &&
+        candidates.every(c => target.contains(c.body))));
+    });
+    // Locate the boundary where two top-level bodies would share a
+    // container. Include hidden siblings so collapsed replies cannot be
+    // attributed to a different visible message. Ignore nested mail markup.
+    const shared = new WeakMap();
+    for (const body of root.querySelectorAll(bodySelector)) {
+      if (body.parentElement?.closest(bodySelector) || body.closest(excluded)) continue;
+      for (let el = body.parentElement; el && el !== root; el = el.parentElement)
+        shared.set(el, shared.has(el) ? null : body);
+    }
+    const shapes = new Map();
+    const times = new Set();
+    for (const {body} of candidates) {
+      let container = null, anchor = false, region = false;
+      for (let el = body.parentElement; el && shared.get(el) === body; el = el.parentElement) {
+        container = el;
+        anchor ||= uniqueId(el);
+        region ||= el.matches('[role=region],[role=group],section');
+      }
+      const fields = selector => container ? fieldsIn(container, selector) : [];
+      const dates = fields(replyDate + ',time,[title]').filter(el =>
+        !el.closest('a,button,[role=button]') && el.childElementCount === 0);
+      const labelled = container && refs(body,'aria-labelledby').some(id => {
+        const label = document.getElementById(id);
+        return label && uniqueId(label) && container.contains(label) &&
+          visible(label) && !label.closest(outsideBody) && !label.querySelector(bodySelector);
+      });
+      const bodyId = uniqueId(body);
+      const full = new Set(dates.map(timestamp).filter(Boolean));
+      if (full.size === 1) times.add(full.values().next().value);
+      shapes.set(body, {
+        separate_containers:!!container, unique_body_ids:bodyId, unique_container_ids:anchor,
+        labelled_by:!!labelled, regions:region,
+        controls_body:bodyId && fields('[aria-controls]').some(el => refs(el,'aria-controls').includes(body.id)),
+        headers:fields(headerMarkers + ',header,[role=heading]').length > 0,
+        sender_fields:fields(replySender).length > 0,
+        date_fields:fields(replyDate + ',time').length > 0,
+        complete_dates:full.size > 0,
+        time_labels:dates.some(el => /\b\d{1,2}:\d\d\b/.test((el.getAttribute('title') || '').slice(0,100))),
+        contact_controls:fields('[aria-haspopup=dialog],[data-is-focusable=true][role=button]').length > 0,
+        disclosure_controls:fields('[aria-expanded]').length > 0
+      });
+    }
+    const links = {
+      route_changed:location.href !== item.path, route_item:!!route, route_matches:routeMatches,
+      route_variant:routeVariant, distinct_dates:times.size === candidates.length,
+      controls_pane:controlsPane,
+      list_expander:row.hasAttribute('aria-expanded') || !!row.querySelector(
+        '[aria-expanded],[aria-label^="Expand conversation" i],[aria-label^="Rozwiń konwersację" i]')
+    };
+    for (const name of Object.keys(shapes.get(candidates[0].body)))
+      links[name] = coverage(c => shapes.get(c.body)[name]);
+    return links;
+  };
   // No DOM text, identifiers, element names, counts or attribute values are
   // reported. Derive only fixed, typed signals for the final failed sample.
-  const diagnostic = ({cause, pane, candidates}) => {
+  const diagnostic = ({cause, pane, candidates, root, row}) => {
     const coverage = predicate => {
       const count = candidates.filter(predicate).length;
       return !count ? 'none' : count === candidates.length ? 'all' : 'partial';
     };
     return {multiple_bodies:{
       cause, pane, row_item:!!item.itemid, row_conversation:!!item.convid,
+      links: cause === 'missing_reply_key' && pane && candidates.length <= 100
+        ? paneLinks(root, row, candidates, coverage) : null,
       item_keys:coverage(c => c.itemid), conversation_keys:coverage(c => c.convid),
       message_keys:coverage(c => c.messageid), articles:coverage(c => c.article),
       labelled_bodies:coverage(c => c.body.matches(bodyLabel + ',[data-testid=message-body]')),
@@ -655,7 +733,7 @@ async function inspect(request, demo) {
     if (roots.length && !active.length) return pending('missing_body');
     const root = active[0] || document;
     const candidates = bodies(root).map(body => identify(body, root));
-    const conflict = cause => pending({cause, pane:root !== document, candidates});
+    const conflict = cause => pending({cause, pane:root !== document, candidates, root, row});
     // A reply disappearing during a re-render does not make the remaining
     // reply the intended one. A known message key can still resolve it.
     if (candidates.length > 1) sawGroup = true;

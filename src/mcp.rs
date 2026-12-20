@@ -193,7 +193,7 @@ fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
     assert_eq!(payload["code"], "reading_pane_unconfirmed");
     assert_eq!(payload["reason"], "multiple_bodies");
     assert_eq!(payload["diagnostic"], diagnostic);
-    for field in ["cause", "item_keys", "row_item", "html", "subject"] {
+    for field in ["cause", "item_keys", "row_item", "html", "subject", "links"] {
         let mut bad = diagnostic.clone();
         bad[field] = json!("private message text");
         assert!(serde_json::from_value::<Failure>(wire(bad)).is_err());

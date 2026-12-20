@@ -228,6 +228,33 @@ enum Coverage {
     All,
 }
 
+// Aggregate evidence for an unkeyed group, never a DOM dump. Keep
+// observations separate from the rules that authorize releasing mail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PaneLinks {
+    route_changed: bool,
+    route_item: bool,
+    route_matches: bool,
+    route_variant: bool,
+    distinct_dates: bool,
+    controls_pane: bool,
+    list_expander: bool,
+    separate_containers: Coverage,
+    unique_body_ids: Coverage,
+    unique_container_ids: Coverage,
+    labelled_by: Coverage,
+    controls_body: Coverage,
+    regions: Coverage,
+    headers: Coverage,
+    sender_fields: Coverage,
+    date_fields: Coverage,
+    complete_dates: Coverage,
+    time_labels: Coverage,
+    contact_controls: Coverage,
+    disclosure_controls: Coverage,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct PaneConflict {
@@ -241,6 +268,8 @@ pub struct PaneConflict {
     articles: Coverage,
     labelled_bodies: Coverage,
     header_markers: Coverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    links: Option<PaneLinks>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]

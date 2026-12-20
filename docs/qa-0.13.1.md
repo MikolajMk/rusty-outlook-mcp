@@ -15,6 +15,14 @@ Version 0.13.0 could report the same `multiple_bodies` reason at six points in t
 
 The diagnostic describes the last failed observation. Its fixed flags cover the selected row, the presence of a pane and the availability of structural markers. A key marked present may still be duplicated or conflicting. No mail text, attribute values, message IDs, HTML, addresses or query strings are included. A lack of evidence is a reason to stop. Never retry by selecting the first or last body.
 
+## Confirmed failure path
+
+A sender search returned a unique matching row with a conversation key and no specific item key. The active pane contained multiple labelled bodies. None had a recognized item key, message key, conversation key or enclosing article. The reader stopped at `missing_reply_key` before extracting candidate headers. This rules out transport errors and access policy as the cause of that refusal. The absence of recognized header markers does not establish that Outlook displayed no headers. Without a verified owner, the reader does not scan surrounding text for a header.
+
+A second authorized check with 0.13.2 verified that the changed route identified the exact conversation from the selected row. Each visible body had a separate container with a header, contact and disclosure controls. No recognized per-reply keys, body links, sender fields or complete timestamps in the inspected date controls were available. Route equality identifies the conversation only. Neither observation returned text or reply choices. Both openings could have changed read state.
+
+These versions leave the unkeyed layout unsupported. The positive test below uses a separately identifiable layout.
+
 ## Offline regression
 
 The tests use an intercepted document in a temporary Chrome profile with networking disabled. They submit a sender search, use the result ID directly with a 5,000-character limit and change the route when opening the conversation.

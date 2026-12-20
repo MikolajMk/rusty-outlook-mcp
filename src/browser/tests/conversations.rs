@@ -263,7 +263,13 @@ fn large_conversations_cap_filter_and_expire_their_choice_headers() {
 
 // Exercise the search result's original ID in the production inspection
 // path. The URL is intercepted by the test fixture with Chrome offline.
-fn sender_result(b: &mut Browser, incomplete: bool) -> Request {
+enum ReplyLayout {
+    Identified,
+    OneMissingKey,
+    Unkeyed,
+}
+
+fn sender_result(b: &mut Browser, layout: ReplyLayout) -> Request {
     app(
         b,
         r#"
@@ -296,14 +302,25 @@ fn sender_result(b: &mut Browser, incomplete: bool) -> Request {
                     }
                     if (window.incomplete)
                         root.lastChild.querySelector('[role=document]').removeAttribute('data-message-id');
+                    if (window.unkeyed) {
+                        root.removeAttribute('data-conversation-id');
+                        for (const article of [...root.children]) {
+                            const wrapper = document.createElement('div');
+                            article.querySelector('[role=document]').removeAttribute('data-message-id');
+                            wrapper.append(...article.childNodes);
+                            article.replaceWith(wrapper);
+                        }
+                    }
                 };
                 list.removeAttribute('aria-busy');
             },100);
         };
     "#,
     );
-    if incomplete {
-        app(b, "window.incomplete = true");
+    match layout {
+        ReplyLayout::Identified => (),
+        ReplyLayout::OneMissingKey => app(b, "window.incomplete = true"),
+        ReplyLayout::Unkeyed => app(b, "window.unkeyed = true"),
     }
     let page = b
         .reviewed_data(
@@ -323,7 +340,7 @@ fn sender_result(b: &mut Browser, incomplete: bool) -> Request {
 #[ignore = "offline Chrome"]
 fn sender_search_selects_a_verified_reply_by_header_after_route_and_order_change() {
     let mut b = routed::mailbox();
-    let request = sender_result(&mut b, false);
+    let request = sender_result(&mut b, ReplyLayout::Identified);
     let choices = b.reviewed_data(request, |_| Ok(())).unwrap();
     assert_eq!(choices["code"], "message_selection_required");
     let headers = choices["headers"].as_array().unwrap();
@@ -359,7 +376,7 @@ fn sender_search_selects_a_verified_reply_by_header_after_route_and_order_change
 #[ignore = "offline Chrome"]
 fn sender_search_rejects_an_unidentified_reply_even_with_a_key_in_quoted_html() {
     let mut b = routed::mailbox();
-    let req = sender_result(&mut b, true);
+    let req = sender_result(&mut b, ReplyLayout::OneMissingKey);
     let diagnostic = conflict(b.reviewed_data(req.clone(), |review| {
         assert!(matches!(review, Review::Open { .. }));
         Ok(())
@@ -370,4 +387,110 @@ fn sender_search_rejects_an_unidentified_reply_even_with_a_key_in_quoted_html() 
     assert_eq!(diagnostic.labelled_bodies, Coverage::All);
     assert_eq!(b.data(req), Err(Failure::StaleId));
     app(&mut b, "if (clicks !== 1) throw Error('repeated click')");
+}
+
+// Reproduce only the structural signals of the reported failure. The
+// search row names a conversation, but labelled bodies have no known keys
+// or enclosing articles. Nearby header-shaped nodes are not evidence.
+#[test]
+#[ignore = "offline Chrome"]
+fn sender_search_with_only_a_conversation_row_and_unkeyed_bodies_stops_before_selection() {
+    let mut b = routed::mailbox();
+    let request = sender_result(&mut b, ReplyLayout::Unkeyed);
+    let diagnostic = conflict(b.reviewed_data(request, |review| {
+        assert!(matches!(review, Review::Open { .. }));
+        Ok(())
+    }));
+    assert_eq!(
+        diagnostic,
+        PaneConflict {
+            cause: ConflictCause::MissingReplyKey,
+            row_item: false,
+            row_conversation: true,
+            pane: true,
+            item_keys: Coverage::None,
+            conversation_keys: Coverage::None,
+            message_keys: Coverage::None,
+            articles: Coverage::None,
+            labelled_bodies: Coverage::All,
+            header_markers: Coverage::None,
+            links: Some(PaneLinks {
+                route_changed: true,
+                route_item: true,
+                route_matches: false,
+                route_variant: false,
+                distinct_dates: true,
+                controls_pane: false,
+                list_expander: false,
+                separate_containers: Coverage::All,
+                unique_body_ids: Coverage::None,
+                unique_container_ids: Coverage::None,
+                labelled_by: Coverage::None,
+                controls_body: Coverage::None,
+                regions: Coverage::None,
+                headers: Coverage::All,
+                sender_fields: Coverage::All,
+                date_fields: Coverage::All,
+                complete_dates: Coverage::All,
+                time_labels: Coverage::None,
+                contact_controls: Coverage::None,
+                disclosure_controls: Coverage::None,
+            }),
+        }
+    );
+    let count = b
+        .evaluate(
+            "function(){return globalThis.outlookHandles.size}",
+            Value::Null,
+        )
+        .unwrap();
+    assert_eq!(count, 0);
+    app(&mut b, "if (clicks !== 1) throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn accessibility_links_and_route_matches_are_diagnostic_only() {
+    let mut b = routed::mailbox();
+    let request = sender_result(&mut b, ReplyLayout::Unkeyed);
+    app(
+        &mut b,
+        r#"
+        list.firstChild.addEventListener('click', event => {
+            const row = event.currentTarget;
+            const root = pane.firstChild;
+            root.id = 'fixture-pane';
+            row.setAttribute('aria-controls', root.id);
+            row.setAttribute('aria-expanded','false');
+            history.replaceState(null, '', '/mail/0/search/fixture/id/' + row.dataset.convid);
+            for (const wrapper of root.children) {
+                const header = wrapper.querySelector('header');
+                const body = wrapper.querySelector('[role=document]');
+                const suffix = crypto.randomUUID();
+                wrapper.id = 'fixture-owner-' + suffix;
+                wrapper.setAttribute('role','region');
+                header.id = 'fixture-header-' + suffix;
+                body.id = 'fixture-body-' + suffix;
+                body.setAttribute('aria-labelledby',header.id);
+                header.setAttribute('aria-controls',body.id);
+                header.setAttribute('aria-expanded','true');
+            }
+        });
+    "#,
+    );
+    let diagnostic = conflict(b.data(request));
+    assert_eq!(diagnostic.cause, ConflictCause::MissingReplyKey);
+    let links = diagnostic.links.unwrap();
+    assert!(links.route_matches && links.controls_pane && links.list_expander);
+    assert_eq!(links.unique_container_ids, Coverage::All);
+    assert_eq!(links.unique_body_ids, Coverage::All);
+    assert_eq!(links.labelled_by, Coverage::All);
+    assert_eq!(links.controls_body, Coverage::All);
+    assert_eq!(links.regions, Coverage::All);
+    assert_eq!(links.disclosure_controls, Coverage::All);
+    let wire = json!(diagnostic);
+    assert!(!wire.to_string().contains("fixture"));
+    let mut contaminated = wire;
+    contaminated["links"]["body_id"] = json!("not allowed");
+    assert!(serde_json::from_value::<PaneConflict>(contaminated).is_err());
 }
