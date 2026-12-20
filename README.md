@@ -144,7 +144,7 @@ Folder discovery and navigation require **Full Access** in menu-controlled sessi
 
 ### Reading a conversation
 
-1. Pass the ID of the requested search result or list row to `outlook_read`. If Outlook identifies a specific reply, the server reads only its matching visible body, even when other replies are expanded.
+1. Pass the ID of the requested search result or list row to `outlook_read`. If Outlook identifies a specific reply, the server reads only its matching visible body, even when other replies are expanded. Grouped choices can also use message keys on the body when the adjacent header belongs to the same single-message article.
 2. A conversation may have several identifiable replies with no specific message selected. In that case the result has `code: "message_selection_required"`, up to ten filtered `headers` and no message text. These are currently expanded messages, which may be only part of the thread.
 3. Identify the requested message by its header. If the choice is unclear, ask the user. Never choose by position or by sender alone. Pass its new `id` to `outlook_read` with the desired `max_chars`. The server rechecks the selection and reads it without clicking again.
 
@@ -183,10 +183,10 @@ The app is in English. It recognizes selected English and Polish controls in Out
 | `navigation_unconfirmed` | The requested folder or tab could not be verified. Check status and discard old IDs. A disabled or unrecognized Inbox tab cannot be selected. |
 | `reading_pane_unconfirmed` | Check the `reason` below. Outlook may already have marked the message as read. Do not retry automatically. |
 
-If a read fails, the client can report the fixed `reason` without including a subject, sender, message ID or mail content.
+If a read fails, report the fixed `reason` without including a subject, sender, message ID or mail content. For `multiple_bodies`, also include `diagnostic.cause` and the structural flags. They describe the final failed observation. They contain no message text or identifiers.
 
 - `row_changed`, `selection_unconfirmed`, `identity_unconfirmed` or `binding_mismatch` means the selected row or the pane could not be tied to the approved message.
-- `missing_body` or `multiple_bodies` means Outlook did not show one identifiable message. The server withholds text if identifiers or reply headers cannot establish a safe selection.
+- `missing_body` or `multiple_bodies` means Outlook did not show one identifiable message. The server withholds text if identifiers or reply headers cannot establish a safe selection. A missing reply key, duplicate target, changed group, unverified conversation, reused body, missing header and nested content have separate diagnostic codes.
 - `stale_body`, `busy`, `empty_body` or `unstable_body` means the previous message was still present or the new text did not finish loading reliably.
 
 After a failed read, refresh the list and check the view before attempting another read.

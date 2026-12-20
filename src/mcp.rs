@@ -1,6 +1,6 @@
 pub mod http;
 use crate::{
-    browser::Failure,
+    browser::{Failure, PaneIssue},
     policy::{Access, Mode},
     session::{Queue, Work, Worker},
 };
@@ -155,6 +155,10 @@ impl ServerHandler for Outlook {
 
 fn error_payload(error: Failure) -> Value {
     match error {
+        Failure::ReadingPaneUnconfirmed(PaneIssue::MultipleBodies(diagnostic)) => json!({
+            "code":"reading_pane_unconfirmed", "reason":"multiple_bodies",
+            "diagnostic":diagnostic, "detail":error.detail()
+        }),
         Failure::ReadingPaneUnconfirmed(reason) => json!({
             "code":"reading_pane_unconfirmed", "reason":reason, "detail":error.detail()
         }),
@@ -164,7 +168,6 @@ fn error_payload(error: Failure) -> Value {
 
 #[test]
 fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
-    use crate::browser::PaneIssue;
     let error = Failure::ReadingPaneUnconfirmed(PaneIssue::BindingMismatch);
     let payload = error_payload(error);
     assert_eq!(
@@ -179,6 +182,22 @@ fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
         )
         .is_err()
     );
+    let diagnostic = json!({
+        "cause":"missing_reply_key", "row_item":false, "row_conversation":true, "pane":true,
+        "item_keys":"none", "conversation_keys":"partial", "message_keys":"none",
+        "articles":"all", "labelled_bodies":"all", "header_markers":"partial"
+    });
+    let wire = |d: Value| json!({"reading_pane_unconfirmed":{"multiple_bodies":d}});
+    let parsed = serde_json::from_value(wire(diagnostic.clone())).unwrap();
+    let payload = error_payload(parsed);
+    assert_eq!(payload["code"], "reading_pane_unconfirmed");
+    assert_eq!(payload["reason"], "multiple_bodies");
+    assert_eq!(payload["diagnostic"], diagnostic);
+    for field in ["cause", "item_keys", "row_item", "html", "subject"] {
+        let mut bad = diagnostic.clone();
+        bad[field] = json!("private message text");
+        assert!(serde_json::from_value::<Failure>(wire(bad)).is_err());
+    }
     assert_eq!(error_payload(Failure::StaleId)["code"], "stale_id");
 }
 

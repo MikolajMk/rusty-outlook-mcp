@@ -343,11 +343,25 @@ fn hidden_content_attributes_links_and_codes_do_not_cross_the_review_boundary() 
 #[test]
 #[ignore = "offline Chrome"]
 fn changed_or_ambiguous_panes_never_reach_the_agent() {
+    let conflict = |cause| {
+        PaneIssue::MultipleBodies(PaneConflict {
+            cause,
+            row_item: false,
+            row_conversation: true,
+            pane: false,
+            item_keys: Coverage::None,
+            conversation_keys: Coverage::All,
+            message_keys: Coverage::None,
+            articles: Coverage::None,
+            labelled_bodies: Coverage::None,
+            header_markers: Coverage::None,
+        })
+    };
     let mut b = Browser::start(Mode::Demo, true).unwrap();
     for (modification, issue) in [
         (
             "document.querySelector('main').append(document.querySelector('main div').cloneNode(true))",
-            PaneIssue::MultipleBodies,
+            conflict(ConflictCause::MissingPane),
         ),
         (
             "document.querySelector('main div').dataset.convid='wrong'",
@@ -363,7 +377,7 @@ fn changed_or_ambiguous_panes_never_reach_the_agent() {
         ),
         (
             "document.querySelector('main div').innerHTML='<div role=document>A</div><div role=document>B</div>'",
-            PaneIssue::MultipleBodies,
+            conflict(ConflictCause::NestedBodies),
         ),
         (
             "row.setAttribute('aria-selected','false')",

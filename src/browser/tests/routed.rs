@@ -3,9 +3,7 @@
 // networking and DNS disabled before any Fetch interception is installed.
 use super::*;
 
-#[test]
-#[ignore = "offline Chrome"]
-fn routed_mailbox_returns_to_inbox_after_empty_search_and_reloads_all_folders() {
+pub(super) fn mailbox() -> Browser {
     let mut b = Browser::blank(true, true).unwrap();
     b.chrome
         .call(
@@ -25,6 +23,13 @@ fn routed_mailbox_returns_to_inbox_after_empty_search_and_reloads_all_folders() 
         assert!(Instant::now() < deadline, "offline fixture did not load");
         std::thread::sleep(Duration::from_millis(50));
     }
+    b
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn routed_mailbox_returns_to_inbox_after_empty_search_and_reloads_all_folders() {
+    let mut b = mailbox();
     let page = b.headers("search", 5, Some("absent".into())).unwrap();
     assert_eq!(page["view"]["search_active"], true);
     assert_eq!(page["rendered_rows"], 0);

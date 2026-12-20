@@ -24,6 +24,13 @@ fn read(page: &Value, index: usize) -> Request {
     }
 }
 
+fn conflict(result: Result<Value>) -> PaneConflict {
+    match result {
+        Err(Failure::ReadingPaneUnconfirmed(PaneIssue::MultipleBodies(d))) => d,
+        _ => panic!("expected a typed refusal with no message"),
+    }
+}
+
 fn first(b: &mut Browser) -> Request {
     read(&b.headers("list", 1, None).unwrap(), 0)
 }
@@ -152,13 +159,37 @@ fn withdrawn_swapped_or_changed_choices_cannot_fall_back_to_another_body() {
 #[ignore = "offline Chrome"]
 fn ambiguous_or_cross_thread_identities_never_release_text() {
     let mut b = thread();
-    for change in [
-        "root.lastChild.dataset.itemid=root.firstChild.dataset.itemid",
-        "root.lastChild.removeAttribute('data-itemid')",
-        "root.lastChild.dataset.convid='different-conversation'",
-        "root.removeAttribute('data-convid')",
-        "root.firstChild.querySelector('header').remove()",
-        "root.lastChild.setAttribute('data-item-id','conflicting')",
+    use ConflictCause::*;
+    for (change, expected) in [
+        (
+            "root.lastChild.dataset.itemid=root.firstChild.dataset.itemid",
+            Some(DuplicateReplyKey),
+        ),
+        (
+            "root.lastChild.removeAttribute('data-itemid')",
+            Some(MissingReplyKey),
+        ),
+        (
+            "root.lastChild.dataset.convid='different-conversation'",
+            None,
+        ),
+        (
+            "root.removeAttribute('data-convid')",
+            Some(MissingConversationBinding),
+        ),
+        (
+            "root.firstChild.querySelector('header').remove()",
+            Some(MissingReplyHeader),
+        ),
+        (
+            "root.lastChild.setAttribute('data-item-id','conflicting')",
+            None,
+        ),
+        (
+            "root.setAttribute('data-conversation-id','conflicting')",
+            None,
+        ),
+        ("pane.append(root.cloneNode(true))", Some(MultiplePanes)),
     ] {
         app(
             &mut b,
@@ -171,10 +202,15 @@ fn ambiguous_or_cross_thread_identities_never_release_text() {
             ),
         );
         let req = first(&mut b);
-        assert!(matches!(
-            b.data(req),
-            Err(Failure::ReadingPaneUnconfirmed(_))
-        ));
+        let result = b.data(req);
+        if let Some(expected) = expected {
+            assert_eq!(conflict(result).cause, expected);
+        } else {
+            assert_eq!(
+                result,
+                Err(Failure::ReadingPaneUnconfirmed(PaneIssue::BindingMismatch))
+            );
+        }
     }
 }
 
@@ -193,10 +229,7 @@ fn a_group_shrinking_during_loading_does_not_select_the_last_survivor() {
     "#,
     );
     let req = first(&mut b);
-    assert_eq!(
-        b.data(req),
-        Err(Failure::ReadingPaneUnconfirmed(PaneIssue::MultipleBodies))
-    );
+    assert_eq!(conflict(b.data(req)).cause, ConflictCause::GroupChanged);
 }
 
 #[test]
@@ -226,4 +259,115 @@ fn large_conversations_cap_filter_and_expire_their_choice_headers() {
     assert!(!choices.to_string().contains("883355"));
     b.evaluate("function(){for (const h of globalThis.outlookHandles.values()) h.created -= 121000;return true;}",Value::Null).unwrap();
     assert_eq!(b.data(read(&choices, 0)), Err(Failure::StaleId));
+}
+
+// Exercise the search result's original ID in the production inspection
+// path. The URL is intercepted by the test fixture with Chrome offline.
+fn sender_result(b: &mut Browser, incomplete: bool) -> Request {
+    app(
+        b,
+        r#"
+        window.clicks = 0;
+        const field = document.querySelector('input');
+        field.onkeydown = event => {
+            if (event.key !== 'Enter' || field.value !== 'from:jules@example.invalid') return;
+            history.pushState(null, '', '/mail/0/search/fixture/');
+            list.setAttribute('aria-busy','true');
+            setTimeout(() => {
+                render('Jules Fixture');
+                document.querySelector('h2').textContent = 'Top results';
+                const row = list.firstElementChild, open = row.onclick;
+                row.onclick = () => {
+                    clicks++;
+                    open();
+                    const root = pane.firstChild;
+                    root.setAttribute('data-conversation-id', root.dataset.convid);
+                    root.removeAttribute('data-convid');
+                    history.pushState(null, '', '/mail/0/search/fixture/id/thread');
+                    for (const article of root.children) {
+                        const body = article.querySelector('[role=document]');
+                        body.setAttribute('data-message-id',article.dataset.itemid);
+                        article.removeAttribute('data-itemid');
+                        body.setAttribute('aria-label','Message body');
+                        article.querySelector('[data-testid=sender]').dataset.testid='message-sender';
+                        article.querySelector('[data-testid=subject]').dataset.testid='message-subject';
+                        body.insertAdjacentHTML('beforeend',
+                            '<blockquote><article data-message-id="injected"><span data-testid="sender">Impostor</span><div role="document">Secret quote</div></article></blockquote>');
+                    }
+                    if (window.incomplete)
+                        root.lastChild.querySelector('[role=document]').removeAttribute('data-message-id');
+                };
+                list.removeAttribute('aria-busy');
+            },100);
+        };
+    "#,
+    );
+    if incomplete {
+        app(b, "window.incomplete = true");
+    }
+    let page = b
+        .reviewed_data(
+            Request::Search {
+                query: "from:jules@example.invalid".into(),
+                limit: 10,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(page["view"]["search_active"], true);
+    assert_eq!(page["matched_rows"], 1);
+    read(&page, 0)
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn sender_search_selects_a_verified_reply_by_header_after_route_and_order_change() {
+    let mut b = routed::mailbox();
+    let request = sender_result(&mut b, false);
+    let choices = b.reviewed_data(request, |_| Ok(())).unwrap();
+    assert_eq!(choices["code"], "message_selection_required");
+    let headers = choices["headers"].as_array().unwrap();
+    assert_eq!(headers.len(), 3);
+    for marker in ["draft", "Impostor", "Secret quote", "injected", "private-"] {
+        assert!(!choices.to_string().contains(marker));
+    }
+    let reply = headers
+        .iter()
+        .find(|h| h["date_time"] == "2026-01-02T11:20:00Z")
+        .unwrap();
+    assert_eq!(reply["sender"], "Jules Fixture");
+    app(
+        &mut b,
+        "pane.firstChild.append(pane.firstChild.children[1])",
+    );
+    let id = reply["id"].as_str().unwrap().to_owned();
+    let data = b
+        .reviewed_data(
+            Request::Read {
+                id,
+                max_chars: 5000,
+            },
+            |_| Ok(()),
+        )
+        .unwrap();
+    assert_eq!(data["message"]["text"], "Revised draft");
+    assert_eq!(data["message"]["opened"], false);
+    app(&mut b, "if (clicks !== 1) throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn sender_search_rejects_an_unidentified_reply_even_with_a_key_in_quoted_html() {
+    let mut b = routed::mailbox();
+    let req = sender_result(&mut b, true);
+    let diagnostic = conflict(b.reviewed_data(req.clone(), |review| {
+        assert!(matches!(review, Review::Open { .. }));
+        Ok(())
+    }));
+    assert_eq!(diagnostic.cause, ConflictCause::MissingReplyKey);
+    assert_eq!(diagnostic.message_keys, Coverage::Partial);
+    assert_eq!(diagnostic.conversation_keys, Coverage::All);
+    assert_eq!(diagnostic.labelled_bodies, Coverage::All);
+    assert_eq!(b.data(req), Err(Failure::StaleId));
+    app(&mut b, "if (clicks !== 1) throw Error('repeated click')");
 }

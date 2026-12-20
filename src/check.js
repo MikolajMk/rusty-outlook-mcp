@@ -29,7 +29,8 @@ async function inspect(request, demo) {
   const search = () => find('#topSearchInput, [role=search] input, input[role=searchbox], ' +
     'input[role=combobox][aria-label*="Search" i], input[role=combobox][aria-label*="Szuk" i]');
   const folders = () => !!find('[role=tree] [role=treeitem], [data-folderid], [data-folder-id]');
-  const rowSelector = '[role=option][data-convid], [role=option][data-itemid], [role=option][data-item-id], ' +
+  const rowSelector = '[role=option]:is([data-convid],[data-conv-id],[data-conversationid],[data-conversation-id]), ' +
+    '[role=option][data-itemid], [role=option][data-item-id], ' +
     '[role=listbox] [data-focusable-row][role=option]';
   const rows = (root = listRoot()) => root ? [...root.querySelectorAll(rowSelector)].filter(el =>
     shell(el) && !el.closest('[role=search],[role=combobox]') &&
@@ -182,15 +183,27 @@ async function inspect(request, demo) {
     }
     return Array.from(text.trim()).slice(0, cap).join('') || null;
   };
-  const itemSelector = '[data-itemid],[data-item-id]';
-  const itemKey = el => {
-    const a = el.getAttribute('data-itemid'), b = el.getAttribute('data-item-id');
-    return a !== null && b !== null && a !== b ? null : a || b || null;
+  // Keep different Outlook key namespaces separate. A missing key and
+  // contradictory aliases must never be treated as the same thing.
+  const itemAttrs = ['data-itemid', 'data-item-id'];
+  const convAttrs = ['data-convid', 'data-conv-id', 'data-conversationid', 'data-conversation-id'];
+  const messageAttrs = ['data-messageid', 'data-message-id'];
+  const attrKey = (el, attrs) => {
+    let key = null;
+    for (const attr of attrs) {
+      const value = el.getAttribute(attr);
+      if (value === null) continue;
+      if (!value.trim() || (key !== null && value !== key)) return false;
+      key = value;
+    }
+    return key;
   };
+  const itemKey = el => attrKey(el, itemAttrs);
+  const convKey = el => attrKey(el, convAttrs);
   const key = row => {
-    const id = itemKey(row);
-    if (row.matches(itemSelector) && !id) return null;
-    return row.dataset.convid || id ? JSON.stringify([row.dataset.convid, id]) : null;
+    const item = itemKey(row), conversation = convKey(row);
+    if (item === false || conversation === false) return null;
+    return conversation || item ? JSON.stringify([conversation, item]) : null;
   };
   const subjectSelector = '[data-testid=subject], .TtcXM';
   const dateSelector = '[data-testid=date], .qq2gS';
@@ -273,7 +286,7 @@ async function inspect(request, demo) {
       const fields = header(row);
       const ref = key(row) && (fields.subject || fields.sender) ? batch + '-' + i : null;
       if (ref) handles.set(ref, {
-        row, convid: row.dataset.convid, itemid: itemKey(row),
+        row, convid: convKey(row), itemid: itemKey(row),
         path: location.href, context, view, fields, created: performance.now()
       });
       return { id: ref, ...fields };
@@ -512,7 +525,7 @@ async function inspect(request, demo) {
   }
   if (action !== 'read' && action !== 'describe') return fail('unsupported');
   const item = handles.get(id);
-  const matchesKey = row => row.dataset.convid === item.convid && key(row) && itemKey(row) === item.itemid;
+  const matchesKey = row => convKey(row) === item.convid && itemKey(row) === item.itemid;
   const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
   const current = () => item && performance.now() - item.created < 120000 &&
     item.path === location.href && item.context === folderContext() && JSON.stringify(item.view) === JSON.stringify(currentView()) &&
@@ -534,41 +547,69 @@ async function inspect(request, demo) {
     .filter(el => visible(el) && !el.parentElement?.closest(bodySelector) &&
       !el.closest(excluded) && (root !== document || el.matches(documentBody)));
 
-  // Read identities from the message boundary outwards, never from HTML
-  // inside the body. A conversation key cannot identify an individual reply.
+  const articleSelector = 'article,[role=article],[role=listitem]';
+  const replyBoundary = [...itemAttrs, ...messageAttrs].map(name => '[' + name + ']').join(',');
+  const replySender = '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
+  const replySubject = subjectSelector + ',[data-testid=message-subject],[itemprop=headline]';
+  const replyDate = dateSelector + ',time[datetime],[data-testid=message-date],[itemprop=dateSent]';
+  const headerMarkers = replySender + ',' + replySubject + ',' + replyDate;
+  // Read only identities on the body boundary or its ancestors in the
+  // same pane. A message key is never compared to a list item key.
   const identify = (body, root) => {
-    let owner = null, itemid = null, convid = null;
+    let owner = null, article = null, itemid = null, messageid = null, convid = null;
     for (let el = body; el; el = el.parentElement) {
-      if (el.matches(itemSelector)) {
-        const value = itemKey(el);
-        if (!value || (itemid && itemid !== value)) return null;
-        itemid = value;
-        owner = el;
-      }
-      if (el.hasAttribute('data-convid')) {
-        const value = el.dataset.convid;
-        if (!value || (convid && convid !== value)) return null;
-        convid = value;
-      }
+      const i = itemKey(el), m = attrKey(el, messageAttrs), c = convKey(el);
+      if (i === false || m === false || c === false ||
+          (i && itemid && itemid !== i) || (m && messageid && messageid !== m) ||
+          (c && convid && convid !== c)) return null;
+      if (i || m) owner = el;
+      itemid ||= i;
+      messageid ||= m;
+      convid ||= c;
+      if (!article && el.matches(articleSelector)) article = el;
       if (el === root) break;
     }
-    return {body, owner, itemid, convid};
+    // A reply key may sit on the body while its header is a sibling. Only
+    // use an enclosing article if it owns this one body and no other item.
+    if (owner && article && article !== body && article.contains(owner) &&
+        bodies(article).length === 1 && [...article.querySelectorAll(replyBoundary)].every(el =>
+          el.contains(body) || el.closest(bodySelector))) owner = article;
+    return {body, owner, article, itemid, messageid, convid};
   };
-  // Only painted, explicitly labelled fields from this reply's container
-  // can become choices. Do not copy previews, titles or message contents.
+  const outsideBody = bodySelector + ',' + excluded + ',[data-testid*=preview i],[data-testid*=snippet i]';
+  const fieldsIn = (owner, selector) => [...owner.querySelectorAll(selector)].filter(el => {
+    const boundary = el.closest(replyBoundary);
+    return visible(el) && (!boundary || boundary === owner || boundary.contains(owner)) &&
+      !el.closest(outsideBody) && !el.querySelector(outsideBody + ',' + replyBoundary);
+  });
   const replyHeader = ({owner}) => {
-    const unsafe = bodySelector + ',' + excluded + ',[data-testid*=preview i],[data-testid*=snippet i]';
     const field = selector => {
-      const fields = [...owner.querySelectorAll(selector)].filter(el =>
-        visible(el) && el.closest(itemSelector) === owner &&
-        !el.closest(unsafe) && !el.querySelector(unsafe + ',' + itemSelector));
+      const fields = fieldsIn(owner, selector);
       return fields.length === 1 ? fields[0] : null;
     };
-    const sender = plain(field('[data-testid=sender],[data-testid=sender-name]'), 712);
-    const subject = plain(field(subjectSelector), 762);
-    const date = field(dateSelector + ',time[datetime]');
+    const sender = plain(field(replySender), 712);
+    const subject = plain(field(replySubject), 762);
+    const date = field(replyDate);
     if (!sender && !subject) return null;
     return {sender, subject, date:plain(date, 612), date_time:timestamp(date)};
+  };
+  // No DOM text, identifiers, element names, counts or attribute values are
+  // reported. Derive only fixed, typed signals for the final failed sample.
+  const diagnostic = ({cause, pane, candidates}) => {
+    const coverage = predicate => {
+      const count = candidates.filter(predicate).length;
+      return !count ? 'none' : count === candidates.length ? 'all' : 'partial';
+    };
+    return {multiple_bodies:{
+      cause, pane, row_item:!!item.itemid, row_conversation:!!item.convid,
+      item_keys:coverage(c => c.itemid), conversation_keys:coverage(c => c.convid),
+      message_keys:coverage(c => c.messageid), articles:coverage(c => c.article),
+      labelled_bodies:coverage(c => c.body.matches(bodyLabel + ',[data-testid=message-body]')),
+      header_markers:coverage(c => {
+        const scope = c.owner || c.article;
+        return scope && scope !== c.body && fieldsIn(scope, headerMarkers).length;
+      })
+    }};
   };
 
   // Remember node identities only. A failed click can leave the row selected
@@ -610,10 +651,11 @@ async function inspect(request, demo) {
     if (!selected(row) || list.filter(selected).length !== 1) return pending('selection_unconfirmed');
     const roots = paneRoots();
     const active = roots.filter(visible);
-    if (active.length > 1) return pending('multiple_bodies');
+    if (active.length > 1) return pending({cause:'multiple_panes', pane:true, candidates:[]});
     if (roots.length && !active.length) return pending('missing_body');
     const root = active[0] || document;
     const candidates = bodies(root).map(body => identify(body, root));
+    const conflict = cause => pending({cause, pane:root !== document, candidates});
     // A reply disappearing during a re-render does not make the remaining
     // reply the intended one. A known message key can still resolve it.
     if (candidates.length > 1) sawGroup = true;
@@ -621,31 +663,41 @@ async function inspect(request, demo) {
     if (candidates.some(c => !c || (item.convid && c.convid && c.convid !== item.convid)))
       return pending('binding_mismatch');
 
-    const wanted = item.choice?.itemid || item.itemid;
-    const matches = wanted ? candidates.filter(c => c.itemid === wanted) : [];
-    if (matches.length > 1) return pending('multiple_bodies');
-    if (wanted && !matches.length) return pending('binding_mismatch');
-    if (!wanted && sawGroup && candidates.length === 1) return pending('multiple_bodies');
+    const choice = item.choice;
+    const wantsItem = !!(choice || item.itemid);
+    const matches = choice
+      ? candidates.filter(c => c.itemid === choice.itemid && c.messageid === choice.messageid)
+      : item.itemid ? candidates.filter(c => c.itemid === item.itemid) : [];
+    if (matches.length > 1) return conflict('duplicate_target');
+    if (wantsItem && !matches.length) return pending('binding_mismatch');
+    if (!wantsItem && sawGroup && candidates.length === 1) return conflict('group_changed');
     const chosen = matches[0] || (candidates.length === 1 ? candidates[0] : null);
+    if (!chosen || choice) {
+      // A new ID must prove the same association again, even if a duplicate
+      // reply was mounted after the initial list of choices was returned.
+      if (root === document) return conflict('missing_pane');
+      if (!item.convid) return pending('identity_unconfirmed');
+      if (candidates.some(c => !c.itemid && !c.messageid)) return conflict('missing_reply_key');
+      if (candidates.some(c => c.convid !== item.convid)) return conflict('missing_conversation_binding');
+      if (candidates.some(c => stale.has(c.body))) return conflict('reused_body');
+      for (const field of ['itemid', 'messageid']) {
+        const ids = candidates.map(c => c[field]).filter(Boolean);
+        if (new Set(ids).size !== ids.length) return conflict('duplicate_reply_key');
+      }
+    }
     if (!chosen) {
-      // Only offer separately identified replies in the selected conversation.
-      // No body text is extracted during this step, even for the first reply.
-      if (!item.convid || root === document ||
-          candidates.some(c => !c.itemid || c.convid !== item.convid || stale.has(c.body)) ||
-          new Set(candidates.map(c => c.itemid)).size !== candidates.length)
-        return pending('multiple_bodies');
       const replies = candidates.slice(0, 10);
       if (replies.some(c => c.body.closest('[aria-busy=true]'))) return pending('busy');
       const fields = replies.map(replyHeader);
-      if (fields.some(h => !h)) return pending('multiple_bodies');
-      const signature = JSON.stringify([candidates.map(c => c.itemid), fields]);
+      if (fields.some(h => !h)) return conflict('missing_reply_header');
+      const signature = JSON.stringify([candidates.map(c => [c.itemid, c.messageid]), fields]);
       if (candidate?.row === row && candidate.signature === signature &&
           replies.every((c, i) => c.owner === candidate.replies[i].owner && c.body === candidate.replies[i].body)) {
         const view = currentView(), context = folderContext(), created = performance.now();
-        const choices = replies.map(({itemid, owner}, i) => {
+        const choices = replies.map(({itemid, messageid, owner, body}, i) => {
           const ref = batch + '-' + i;
           handles.set(ref, {...item, row, view, context, path:location.href, created,
-            choice:{itemid, owner, fields:fields[i]}});
+            choice:{itemid, messageid, owner, body, fields:fields[i]}});
           return {id:ref, ...fields[i]};
         });
         return {choices, more_rendered:candidates.length > choices.length, opened:opening};
@@ -654,35 +706,38 @@ async function inspect(request, demo) {
       candidate = {row, signature, replies};
       return null;
     }
-    const {body, itemid, convid, owner} = chosen;
-    if (item.choice && (owner !== item.choice.owner || convid !== item.convid ||
-        JSON.stringify(replyHeader(chosen)) !== JSON.stringify(item.choice.fields)))
+    const {body, itemid, messageid, convid, owner} = chosen;
+    if (choice && (owner !== choice.owner || body !== choice.body ||
+        JSON.stringify(replyHeader(chosen)) !== JSON.stringify(choice.fields)))
       return pending('binding_mismatch');
     const painted = el => visible(el) && !el.closest(quotes);
-    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > 1 ||
-        [...body.querySelectorAll(itemSelector)].some(el => painted(el) && itemKey(el) !== itemid))
-      return pending('multiple_bodies');
+    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > 1)
+      return conflict('nested_bodies');
+    if ([...body.querySelectorAll(replyBoundary)].some(el => painted(el) &&
+        ((el.matches('[data-itemid],[data-item-id]') && itemKey(el) !== itemid) ||
+         (el.matches('[data-messageid],[data-message-id]') && attrKey(el, messageAttrs) !== messageid))))
+      return conflict('nested_item');
     if (body.closest('[aria-busy=true]')) return pending('busy');
-    const bound = wanted ? itemid === wanted : !!item.convid && convid === item.convid;
+    const bound = wantsItem || (!!item.convid && convid === item.convid);
     // Reusing a container is safe only with an explicit identity binding
     // and a replacement of the previous contents. An attribute change alone
     // cannot prove that the old message has finished leaving the pane.
     const previous = stale.get(body);
     if (previous !== undefined && (!bound || !previous || !visitTextNodes(body, node => !previous.has(node))))
       return pending('stale_body');
-    if ((wanted || needsBinding) && !bound) return pending('identity_unconfirmed');
+    if (needsBinding && !bound) return pending('identity_unconfirmed');
     const text = plain(body, max_chars + 513);
     if (!text) return pending('empty_body');
     if (candidate?.row === row && candidate.body === body && candidate.text === text &&
-        candidate.itemid === itemid && candidate.convid === convid) {
+        candidate.itemid === itemid && candidate.messageid === messageid && candidate.convid === convid) {
       stale.delete(body);
       const points = Array.from(text);
       return {text:points.slice(0, max_chars + 512).join(''), truncated:points.length > max_chars + 512,
               opened:opening, scope:'selected_message'};
     }
     reason = 'unstable_body';
-    candidate = {row, body, text, itemid, convid};
+    candidate = {row, body, text, itemid, messageid, convid};
     return null;
   });
-  return result || fail({reading_pane_unconfirmed: reason});
+  return result || fail({reading_pane_unconfirmed: typeof reason === 'string' ? reason : diagnostic(reason)});
 }

@@ -202,15 +202,54 @@ struct Body {
     scope: String,
 }
 
-// Only these fixed diagnostics may leave Chrome on an unconfirmed read.
-// In particular no Outlook identifiers, DOM fragments or headers are returned.
+// Keep the diagnostic vocabulary closed. In particular neither page-selected
+// labels nor private Outlook identifiers can appear in a failure response.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConflictCause {
+    MultiplePanes,
+    DuplicateTarget,
+    GroupChanged,
+    MissingPane,
+    MissingReplyKey,
+    MissingConversationBinding,
+    ReusedBody,
+    DuplicateReplyKey,
+    MissingReplyHeader,
+    NestedBodies,
+    NestedItem,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Coverage {
+    None,
+    Partial,
+    All,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneConflict {
+    pub cause: ConflictCause,
+    row_item: bool,
+    row_conversation: bool,
+    pane: bool,
+    item_keys: Coverage,
+    conversation_keys: Coverage,
+    message_keys: Coverage,
+    articles: Coverage,
+    labelled_bodies: Coverage,
+    header_markers: Coverage,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneIssue {
     RowChanged,
     SelectionUnconfirmed,
     MissingBody,
-    MultipleBodies,
+    MultipleBodies(PaneConflict),
     BindingMismatch,
     IdentityUnconfirmed,
     StaleBody,
