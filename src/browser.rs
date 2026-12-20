@@ -120,6 +120,8 @@ pub(crate) struct Header {
     id: Option<String>,
     sender: Option<String>,
     subject: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    heading: Option<String>,
     date: Option<String>,
     date_time: Option<String>,
     #[serde(skip_deserializing)]
@@ -144,6 +146,7 @@ impl Header {
         for (field, cap) in [
             (&mut self.sender, 200),
             (&mut self.subject, 250),
+            (&mut self.heading, 200),
             (&mut self.date, 100),
         ] {
             if let Some(raw) = field {
@@ -163,6 +166,7 @@ impl Header {
 #[serde(deny_unknown_fields)]
 struct MessageChoices {
     choices: Vec<Header>,
+    snapshot_bound: bool,
     more_rendered: bool,
     opened: bool,
 }
@@ -171,20 +175,50 @@ impl MessageChoices {
     fn response(mut self, batch: &str) -> Result<Value> {
         if !(2..=10).contains(&self.choices.len())
             || (self.more_rendered && self.choices.len() != 10)
+            || (self.snapshot_bound && (!self.opened || self.more_rendered))
         {
             return Err(Failure::InvalidResponse);
         }
         let mut redacted = false;
         for (index, header) in self.choices.iter_mut().enumerate() {
             if header.id.as_ref() != Some(&format!("{batch}-{index}"))
-                || (header.sender.is_none() && header.subject.is_none())
+                || (!self.snapshot_bound
+                    && (header.heading.is_some()
+                        || (header.sender.is_none() && header.subject.is_none())))
             {
                 return Err(Failure::InvalidResponse);
             }
             redacted |= header.filter()?;
         }
+        if self.snapshot_bound {
+            // Different raw labels can become indistinguishable after filtering.
+            // Compare only what the client will be able to use for selection.
+            let mut seen = std::collections::HashSet::new();
+            for header in &self.choices {
+                let key = [
+                    &header.sender,
+                    &header.subject,
+                    &header.heading,
+                    &header.date_time,
+                    &header.date,
+                ]
+                .map(|field| {
+                    field
+                        .as_deref()
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .to_lowercase()
+                });
+                if key[..4].iter().all(String::is_empty) || !seen.insert(key) {
+                    return Err(Failure::ReadingPaneUnconfirmed(PaneIssue::AmbiguousHeaders));
+                }
+            }
+        }
         Ok(json!({
             "code":"message_selection_required",
+            "snapshot_bound":self.snapshot_bound,
             "detail":"Choose the requested message by its headers and call outlook_read with its new ID. Ask the user if unclear. Never guess by position.",
             "scope":"expanded_messages", "headers":self.choices, "more_rendered":self.more_rendered,
             "opened":self.opened, "truncated":self.choices.iter().any(|h| h.truncated),
@@ -279,6 +313,7 @@ pub enum PaneIssue {
     SelectionUnconfirmed,
     MissingBody,
     MultipleBodies(PaneConflict),
+    AmbiguousHeaders,
     BindingMismatch,
     IdentityUnconfirmed,
     StaleBody,
@@ -711,9 +746,21 @@ impl Browser {
                     json!({"action":"read","id":id,"max_chars":max_chars,"batch":batch}),
                 )?;
                 if raw.get("choices").is_some() {
-                    let choices: MessageChoices =
-                        serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-                    return choices.response(&batch);
+                    let result = serde_json::from_value::<MessageChoices>(raw)
+                        .map_err(|_| Failure::InvalidResponse)
+                        .and_then(|choices| choices.response(&batch));
+                    if result.is_err() {
+                        // Discard inaccessible choices without losing the
+                        // previous-body tracking used to prevent stale reads.
+                        let cleared = self.evaluate(
+                            "function(){globalThis.outlookGuard?.stop();globalThis.outlookHandles?.clear();return true;}",
+                            Value::Null,
+                        );
+                        if cleared != Ok(Value::Bool(true)) {
+                            self.world = Uuid::new_v4();
+                        }
+                    }
+                    return result;
                 }
                 let mut body: Body =
                     serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;

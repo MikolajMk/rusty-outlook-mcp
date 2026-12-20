@@ -148,6 +148,8 @@ Folder discovery and navigation require **Full Access** in menu-controlled sessi
 2. A conversation may have several identifiable replies with no specific message selected. In that case the result has `code: "message_selection_required"`, up to ten filtered `headers` and no message text. These are currently expanded messages, which may be only part of the thread.
 3. Identify the requested message by its header. If the choice is unclear, ask the user. Never choose by position or by sender alone. Pass its new `id` to `outlook_read` with the desired `max_chars`. The server rechecks the selection and reads it without clicking again.
 
+When Outlook omits individual message keys, the server can offer headers from a newly opened conversation with `snapshot_bound: true`. The optional `heading` is the painted reply label. It may differ from a sender name. A change to the reading pane invalidates every ID in this set. A new list, search or navigation also invalidates the IDs. The server will refuse a group if the visible labels cannot distinguish the replies after filtering.
+
 To try this offline, search for `Jules Fixture` in the demo. Select the reply at 11:20. The expected text is “Revised draft”.
 
 ### Example with `stdio --demo`
@@ -187,6 +189,7 @@ If a read fails, report the fixed `reason` without including a subject, sender, 
 
 - `row_changed`, `selection_unconfirmed`, `identity_unconfirmed` or `binding_mismatch` means the selected row or the pane could not be tied to the approved message.
 - `missing_body` or `multiple_bodies` means Outlook did not show one identifiable message. The server withholds text if identifiers or reply headers cannot establish a safe selection. A missing reply key, duplicate target, changed group, unverified conversation, reused body, missing header and nested content have separate diagnostic codes.
+- `ambiguous_headers` means the filtered reply headers give no reliable way to distinguish one message from another. No IDs are released.
 - `stale_body`, `busy`, `empty_body` or `unstable_body` means the previous message was still present or the new text did not finish loading reliably.
 
 After a failed read, refresh the list and check the view before attempting another read.

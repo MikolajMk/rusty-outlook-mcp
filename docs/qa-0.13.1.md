@@ -32,3 +32,14 @@ The tests use an intercepted document in a temporary Chrome profile with network
 - The other conversation tests cover conflicting key aliases, duplicate keys, missing conversation linkage, missing headers, a replaced container, a shrinking group and stale handles. The MCP error test rejects unexpected fields and free-form diagnostic strings.
 
 Run `scripts/check` on macOS with Chrome. These tests demonstrate the supported layouts. A live mailbox requires a separate owner-authorized check.
+
+## Generalized reply selection in 0.13.3
+
+The offline suite exercises two independent ways to confirm a newly opened thread with no individual reply keys.
+
+- A sender search transitions to the exact conversation route. Separate interactive headings have repeated labels and distinct painted dates. The test reorders the replies before issuing IDs, selects by header and checks the text of one reply without a second click.
+- A folder view has no search route. Its pane binds the thread through a conversation key. Semantic headers and Polish body labels allow selection without a URL transition.
+
+Running the search setup against 0.13.2 reproduced `multiple_bodies` with `missing_reply_key`. The route matched and every reply had its own container, heading and controls. The same setup on 0.13.3 returned choices and the selected synthetic reply.
+
+The negative cases cover a different route, an incomplete set of keys, missing or competing headers, hidden siblings, forged headings in mail, equal labels after redaction, nested documents, expiry, a new snapshot, changes in visibility through an external style, and transient changes to content or ownership. These are synthetic fixtures. A successful fixture run cannot establish that a specific live conversation has sufficiently distinct headers.

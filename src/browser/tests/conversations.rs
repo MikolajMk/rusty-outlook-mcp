@@ -450,7 +450,7 @@ fn sender_search_with_only_a_conversation_row_and_unkeyed_bodies_stops_before_se
 
 #[test]
 #[ignore = "offline Chrome"]
-fn accessibility_links_and_route_matches_are_diagnostic_only() {
+fn route_and_element_ids_alone_do_not_verify_an_interactive_reply_header() {
     let mut b = routed::mailbox();
     let request = sender_result(&mut b, ReplyLayout::Unkeyed);
     app(
@@ -479,7 +479,7 @@ fn accessibility_links_and_route_matches_are_diagnostic_only() {
     "#,
     );
     let diagnostic = conflict(b.data(request));
-    assert_eq!(diagnostic.cause, ConflictCause::MissingReplyKey);
+    assert_eq!(diagnostic.cause, ConflictCause::MissingReplyHeader);
     let links = diagnostic.links.unwrap();
     assert!(links.route_matches && links.controls_pane && links.list_expander);
     assert_eq!(links.unique_container_ids, Coverage::All);
@@ -493,4 +493,264 @@ fn accessibility_links_and_route_matches_are_diagnostic_only() {
     let mut contaminated = wire;
     contaminated["links"]["body_id"] = json!("not allowed");
     assert!(serde_json::from_value::<PaneConflict>(contaminated).is_err());
+}
+
+// No article, data item ID, time element, Outlook date class or sender
+// test ID. This is a structural fixture, independent of mailbox data.
+const INTERACTIVE: &str = r#"
+    window.interactive = root => {
+        for (const wrapper of root.children) {
+            const header = wrapper.querySelector('header');
+            const time = header.querySelector('time').textContent;
+            const label = header.querySelector('span').textContent;
+            const body = wrapper.querySelector('[role=document]');
+            const group = document.createElement('div');
+            group.innerHTML = '<div role="heading"><span role="button" aria-haspopup="dialog"></span></div>' +
+                '<button aria-expanded="true">Toggle</button><span class="stamp"></span>' +
+                '<span data-testid="snippet">Private preview</span>' +
+                '<span hidden>Private hidden text</span>';
+            group.querySelector('[role=button]').textContent = label;
+            group.querySelector('.stamp').textContent = 'Fri 1/2/2026 ' + time + ' AM';
+            header.replaceWith(group);
+            body.setAttribute('aria-label','Message body');
+            body.insertAdjacentHTML('beforeend',
+                '<blockquote><div role="heading">Fake header</div><span>12:34</span></blockquote>');
+        }
+    };
+"#;
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_search_uses_the_changed_route_and_selects_by_header_without_another_click() {
+    let mut b = routed::mailbox();
+    let req = sender_result(&mut b, ReplyLayout::Unkeyed);
+    app(&mut b, INTERACTIVE);
+    app(
+        &mut b,
+        r#"
+        document.documentElement.lang = 'en-US';
+        list.firstChild.addEventListener('click', event => {
+            const row = event.currentTarget;
+            const root = pane.firstChild;
+            row.setAttribute('aria-expanded','false');
+            history.replaceState(null, '', '/mail/0/search/fixture/id/' + encodeURIComponent(row.dataset.convid));
+            interactive(root);
+            root.firstChild.id = 'private-unstable-element-id';
+            root.prepend(root.children[1]);
+        });
+    "#,
+    );
+    let choices = b.reviewed_data(req, |_| Ok(())).unwrap();
+    assert_eq!(choices["code"], "message_selection_required");
+    assert_eq!(choices["snapshot_bound"], true);
+    assert_eq!(choices["opened"], true);
+    assert!(choices.get("message").is_none());
+    for secret in [
+        "draft",
+        "private-",
+        "Private",
+        "Fake header",
+        "Toggle",
+        "Secret quote",
+        "Impostor",
+    ] {
+        assert!(!choices.to_string().contains(secret));
+    }
+    let headers = choices["headers"].as_array().unwrap();
+    assert_eq!(headers.len(), 3);
+    let target = headers
+        .iter()
+        .find(|h| h["date_time"] == "2026-01-02T11:20:00")
+        .unwrap();
+    assert_eq!(target["heading"], "Jules Fixture");
+    assert!(target["sender"].is_null() && target["subject"].is_null());
+    let req = Request::Read {
+        id: target["id"].as_str().unwrap().into(),
+        max_chars: 5000,
+    };
+    let result = b
+        .reviewed_data(req.clone(), |review| {
+            if let Review::Open { header, .. } = review {
+                assert_eq!(header.heading.as_deref(), Some("Jules Fixture"));
+                assert_eq!(header.date.as_deref(), Some("Fri 1/2/2026 11:20 AM"));
+            }
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(result["message"]["text"], "Revised draft");
+    assert_eq!(result["message"]["opened"], false);
+    assert_eq!(b.data(req), Err(Failure::StaleId));
+    app(&mut b, "if (clicks !== 1) throw Error('repeated click')");
+}
+
+// A second layout binds the conversation in the pane itself. Use a normal
+// folder, alternate language and semantic headers. No search URL required.
+fn unkeyed_folder(b: &mut Browser, change: &str) -> Request {
+    app(b, INTERACTIVE);
+    app(
+        b,
+        &format!(
+            r#"
+        document.querySelector('h2').textContent = 'Inbox';
+        document.documentElement.lang = 'pl';
+        pane.replaceChildren();
+        row.setAttribute('aria-selected','false');
+        row.onclick = () => {{
+            openThread();
+            const root = pane.firstChild;
+            for (const reply of root.children) {{
+                reply.removeAttribute('data-itemid');
+                reply.querySelector('[role=document]').setAttribute('aria-label','Treść wiadomości');
+            }}
+            {change}
+        }};
+    "#
+        ),
+    );
+    let page = b.headers("list", 1, None).unwrap();
+    assert_eq!(page["view"]["search_active"], false);
+    read(&page, 0)
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_folder_with_semantic_headers_can_select_a_reply_without_a_route() {
+    let mut b = thread();
+    let req = unkeyed_folder(&mut b, "");
+    let choices = b.data(req).unwrap();
+    assert_eq!(choices["snapshot_bound"], true);
+    let target = choices["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|h| h["sender"] == "Jules Fixture" && h["date"] == "11:30")
+        .unwrap();
+    assert_eq!(
+        b.data(read(&choices, target)).unwrap()["message"]["text"],
+        "Final draft"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_ids_expire_on_transient_edits_movement_and_snapshot_replacement() {
+    let mut b = thread();
+    for change in [
+        "const s = body.firstChild.data; body.firstChild.data='changed'; body.firstChild.data=s",
+        "target.replaceWith(target.cloneNode(true))",
+        "const next=target.nextSibling; root.append(target); root.insertBefore(target,next)",
+        "root.remove(); pane.append(root)",
+        "pane.remove(); document.body.append(pane)",
+        "target.querySelector('time').textContent='changed'",
+        "target.setAttribute('data-message-id','unexpected')",
+        "root.lastChild.remove()",
+        "body.hidden=true; body.hidden=false",
+    ] {
+        let req = unkeyed_folder(&mut b, "");
+        let choices = b.data(req).unwrap();
+        app(
+            &mut b,
+            &format!(
+                "{{const root=pane.firstChild,target=root.children[1],body=target.lastChild;{change};}}"
+            ),
+        );
+        assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId), "{change}");
+        assert_eq!(b.data(read(&choices, 0)), Err(Failure::StaleId), "{change}");
+    }
+    let req = unkeyed_folder(&mut b, "");
+    let choices = b.data(req).unwrap();
+    b.headers("list", 1, None).unwrap();
+    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+    assert_eq!(
+        b.evaluate("function(){return !globalThis.outlookGuard}", Value::Null)
+            .unwrap(),
+        true
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_groups_refuse_missing_conflicting_or_indistinguishable_headers() {
+    let mut b = thread();
+    for change in [
+        "interactive(root); root.firstChild.querySelector('[role=heading]').remove()",
+        "interactive(root); root.firstChild.querySelector('[aria-expanded]').remove()",
+        "interactive(root); root.firstChild.querySelector('[aria-haspopup]').remove()",
+        "interactive(root); root.firstChild.lastChild.before(root.firstChild.lastChild.cloneNode(true)); root.firstChild.lastChild.hidden=true",
+        "interactive(root); root.removeAttribute('data-convid')",
+        "interactive(root); root.firstChild.dataset.itemid='only-one'",
+        "interactive(root); root.firstChild.querySelector('[role=heading]').insertAdjacentHTML('afterend','<h3>Ambiguous</h3>')",
+        "interactive(root); root.firstChild.querySelector('[role=heading]').after(root.firstChild.lastChild);",
+    ] {
+        let req = unkeyed_folder(&mut b, change);
+        assert!(
+            matches!(b.data(req), Err(Failure::ReadingPaneUnconfirmed(_))),
+            "{change}"
+        );
+        assert_eq!(
+            b.evaluate(
+                "function(){return globalThis.outlookHandles.size}",
+                Value::Null
+            )
+            .unwrap(),
+            0
+        );
+    }
+    for change in [
+        "interactive(root); for (const el of root.querySelectorAll('.stamp')) el.textContent = '12:00'",
+        "interactive(root); let i=0; for (const el of root.querySelectorAll('[aria-haspopup]')) el.textContent = 'Code '+(123456 + i++); for (const stamp of root.querySelectorAll('.stamp')) stamp.remove()",
+    ] {
+        let req = unkeyed_folder(&mut b, change);
+        assert_eq!(
+            b.data(req),
+            Err(Failure::ReadingPaneUnconfirmed(PaneIssue::AmbiguousHeaders))
+        );
+        assert_eq!(
+            b.evaluate(
+                "function(){return globalThis.outlookHandles?.size || 0}",
+                Value::Null
+            )
+            .unwrap(),
+            0
+        );
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn changing_the_rendered_headers_outside_the_pane_invalidates_snapshot_choices() {
+    let mut b = thread();
+    let req = unkeyed_folder(&mut b, "");
+    let choices = b.data(req).unwrap();
+    // Styles elsewhere can hide a sibling without a mutation inside the pane.
+    app(
+        &mut b,
+        r#"
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('article:first-child{display:none}');
+        document.adoptedStyleSheets = [sheet];
+        if (pane.firstChild.firstChild.getClientRects().length ||
+            !pane.firstChild.children[1].getClientRects().length) throw Error('fixture visibility');
+        "#,
+    );
+    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_choices_reject_a_nested_document_and_expire_even_without_dom_changes() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"root.firstChild.lastChild.insertAdjacentHTML('beforeend','<div role="document">Different document</div>')"#,
+    );
+    let choices = b.data(req).unwrap();
+    assert_eq!(
+        conflict(b.data(read(&choices, 0))).cause,
+        ConflictCause::NestedBodies
+    );
+    let req = unkeyed_folder(&mut b, "");
+    let choices = b.data(req).unwrap();
+    b.evaluate("function(){for (const h of globalThis.outlookHandles.values()) h.created -= 121000;return true;}",Value::Null).unwrap();
+    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
 }

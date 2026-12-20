@@ -154,6 +154,10 @@ async function inspect(request, demo) {
   if (observe().state !== 'mail_list' && action !== 'navigate') return fail('mail_not_ready');
 
   const handles = globalThis.outlookHandles ??= new Map();
+  const clearHandles = () => {
+    globalThis.outlookGuard?.stop();
+    handles.clear();
+  };
   // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
   // form values or common quoted reply blocks. Bound work even for deep mail.
   const plain = (root, cap) => {
@@ -229,6 +233,9 @@ async function inspect(request, demo) {
   const timestamp = el => {
     if (!el) return null;
     const raw = el.getAttribute('datetime') || el.getAttribute('title') || el.innerText || '';
+    return parseTimestamp(raw);
+  };
+  const parseTimestamp = raw => {
     if (raw.length > 100) return null;
     const value = raw.trim().replace(/\s+/g,' ');
     const iso = /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})(?::(\d{2})(\.\d{1,7})?)?(Z|[+-]\d{2}:\d{2})?$/.exec(value);
@@ -271,7 +278,7 @@ async function inspect(request, demo) {
     };
   };
   const snapshot = (items, rendered_rows = items.length) => {
-    handles.clear();
+    clearHandles();
     const dated = items.map(row => ({row, time:timestamp(dateField(row))}));
     const sorted = dated.length > 0 && dated.every(({time}) =>
       time && time.endsWith('Z') === dated[0].time.endsWith('Z'));
@@ -380,7 +387,7 @@ async function inspect(request, demo) {
         counts.get(saved.identity) !== 1) return fail('stale_folder');
     if (action === 'folder_info') return info(matches[0],id);
     folderHandles.clear();
-    handles.clear();
+    clearHandles();
     globalThis.outlookSearch = undefined;
     const change = !matches[0].selected || results();
     const before = change ? capture(rows()) : null;
@@ -405,7 +412,7 @@ async function inspect(request, demo) {
     return confirmed || fail('navigation_unconfirmed');
   }
   if (action === 'navigate') {
-    handles.clear();
+    clearHandles();
     globalThis.outlookSearch = undefined;
     const target = request.target;
     const tab = ['focused','other'].includes(target) ? target : null;
@@ -456,7 +463,7 @@ async function inspect(request, demo) {
     return confirmed || fail('navigation_unconfirmed');
   }
   if (action === 'list') {
-    handles.clear();
+    clearHandles();
     if (busy()) return fail('mail_not_ready');
     const needle = query?.toLowerCase();
     const all = rows();
@@ -469,7 +476,7 @@ async function inspect(request, demo) {
   }
   if (action === 'search') {
     folderHandles.clear();
-    handles.clear();
+    clearHandles();
     const input = search();
     if (!(input instanceof HTMLInputElement) || !['search','text'].includes(input.type) ||
         input.disabled || input.readOnly) return fail('search_unavailable');
@@ -533,8 +540,11 @@ async function inspect(request, demo) {
     matchesKey(item.row) && matchesHeader(item.row);
   if (busy() || !current()) return fail('stale_id');
   const selected = row => row.getAttribute('aria-selected') === 'true';
-  if (item.choice && !selected(item.row)) return fail('stale_id');
+  const pinned = item.choice?.guard;
+  if (item.choice && (!selected(item.row) || (pinned && !pinned.valid()))) return fail('stale_id');
   if (action === 'describe') return { id, ...(item.choice?.fields || item.fields) };
+  // Consume the entire batch, keeping a selected reply under observation
+  // until the second stable sample has been read.
   handles.clear();
   folderHandles.clear();
   globalThis.outlookSearch = undefined;
@@ -582,9 +592,9 @@ async function inspect(request, demo) {
     return visible(el) && (!boundary || boundary === owner || boundary.contains(owner)) &&
       !el.closest(outsideBody) && !el.querySelector(outsideBody + ',' + replyBoundary);
   });
-  const replyHeader = ({owner}) => {
+  const replyHeader = ({owner}, lookup = selector => fieldsIn(owner, selector)) => {
     const field = selector => {
-      const fields = fieldsIn(owner, selector);
+      const fields = lookup(selector);
       return fields.length === 1 ? fields[0] : null;
     };
     const sender = plain(field(replySender), 712);
@@ -593,9 +603,7 @@ async function inspect(request, demo) {
     if (!sender && !subject) return null;
     return {sender, subject, date:plain(date, 612), date_time:timestamp(date)};
   };
-  // Probe relationships only after a refusal. An ID on an arbitrary div,
-  // a nearby timestamp or a selected row alone cannot authorize a read.
-  const paneLinks = (root, row, candidates, coverage) => {
+  const conversationRoute = () => {
     const route = location.pathname.match(/\/id\/([^/]+)\/?$/i);
     let routeMatches = false;
     let routeVariant = false;
@@ -608,14 +616,10 @@ async function inspect(request, demo) {
       }
       catch { /* malformed URL segments are not evidence */ }
     }
-    const uniqueId = el => !!el.id && el.id.length <= 512 &&
-      document.getElementById(el.id) === el && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1;
-    const refs = (el, attr) => (el.getAttribute(attr) || '').trim().split(/\s+/).filter(Boolean);
-    const controlsPane = refs(row,'aria-controls').some(id => {
-      const target = document.getElementById(id);
-      return target && uniqueId(target) && (target === root || (root.contains(target) &&
-        candidates.every(c => target.contains(c.body))));
-    });
+    return {route, routeMatches, routeVariant};
+  };
+
+  const exclusiveOwners = (root, candidates) => {
     // Locate the boundary where two top-level bodies would share a
     // container. Include hidden siblings so collapsed replies cannot be
     // attributed to a different visible message. Ignore nested mail markup.
@@ -625,12 +629,35 @@ async function inspect(request, demo) {
       for (let el = body.parentElement; el && el !== root; el = el.parentElement)
         shared.set(el, shared.has(el) ? null : body);
     }
+    return candidates.map(({body}) => {
+      let owner = null;
+      for (let el = body.parentElement; el && shared.get(el) === body; el = el.parentElement)
+        owner = el;
+      return owner;
+    });
+  };
+  const contactSelector = '[aria-haspopup=dialog],[data-is-focusable=true][role=button]';
+  const headingSelector = '[role=heading],h1,h2,h3,h4,h5,h6';
+
+  // Probe relationships only after a refusal. An ID on an arbitrary div,
+  // a nearby timestamp or a selected row alone cannot authorize a read.
+  const paneLinks = (root, row, candidates, coverage) => {
+    const {route, routeMatches, routeVariant} = conversationRoute();
+    const uniqueId = el => !!el.id && el.id.length <= 512 &&
+      document.getElementById(el.id) === el && document.querySelectorAll('#' + CSS.escape(el.id)).length === 1;
+    const refs = (el, attr) => (el.getAttribute(attr) || '').trim().split(/\s+/).filter(Boolean);
+    const controlsPane = refs(row,'aria-controls').some(id => {
+      const target = document.getElementById(id);
+      return target && uniqueId(target) && (target === root || (root.contains(target) &&
+        candidates.every(c => target.contains(c.body))));
+    });
     const shapes = new Map();
     const times = new Set();
-    for (const {body} of candidates) {
-      let container = null, anchor = false, region = false;
-      for (let el = body.parentElement; el && shared.get(el) === body; el = el.parentElement) {
-        container = el;
+    const owners = exclusiveOwners(root, candidates);
+    for (const [index, {body}] of candidates.entries()) {
+      const container = owners[index];
+      let anchor = false, region = false;
+      for (let el = body.parentElement; container?.contains(el); el = el.parentElement) {
         anchor ||= uniqueId(el);
         region ||= el.matches('[role=region],[role=group],section');
       }
@@ -654,7 +681,7 @@ async function inspect(request, demo) {
         date_fields:fields(replyDate + ',time').length > 0,
         complete_dates:full.size > 0,
         time_labels:dates.some(el => /\b\d{1,2}:\d\d\b/.test((el.getAttribute('title') || '').slice(0,100))),
-        contact_controls:fields('[aria-haspopup=dialog],[data-is-focusable=true][role=button]').length > 0,
+        contact_controls:fields(contactSelector).length > 0,
         disclosure_controls:fields('[aria-expanded]').length > 0
       });
     }
@@ -678,7 +705,8 @@ async function inspect(request, demo) {
     };
     return {multiple_bodies:{
       cause, pane, row_item:!!item.itemid, row_conversation:!!item.convid,
-      links: cause === 'missing_reply_key' && pane && candidates.length <= 100
+      links: (cause === 'missing_reply_key' || (cause === 'missing_reply_header' &&
+        candidates.every(c => !c.itemid && !c.messageid))) && pane && candidates.length <= 100
         ? paneLinks(root, row, candidates, coverage) : null,
       item_keys:coverage(c => c.itemid), conversation_keys:coverage(c => c.convid),
       message_keys:coverage(c => c.messageid), articles:coverage(c => c.article),
@@ -714,11 +742,115 @@ async function inspect(request, demo) {
     }
     item.row.click();
   }
+  // A URL or a pane key identifies the thread only. For layouts with no
+  // reply keys, expose choices only for a newly opened, verified thread.
+  // Never downgrade a partial set of keys or a previously keyed choice.
+  const bindUnkeyed = (root, candidates) => {
+    if ((!opening && !pinned) || !item.convid || item.itemid ||
+        candidates.length < 2 || candidates.length > 10 || busy() ||
+        candidates.some(c => c.itemid || c.messageid || stale.has(c.body) ||
+          !c.body.matches(bodyLabel + ',[data-testid=message-body]'))) return false;
+    const {route, routeMatches} = conversationRoute();
+    if (route && !routeMatches) return false;
+    if (!candidates.every(c => c.convid === item.convid)) {
+      // Without a pane key, require an exact transition to the row's
+      // conversation. A previous pane could otherwise survive the click.
+      if (!routeMatches || candidates.some(c => c.convid) ||
+          (opening && (needsBinding || new URL(item.path).pathname === location.pathname))) return false;
+    }
+    const owners = exclusiveOwners(root, candidates);
+    for (const [i, c] of candidates.entries()) {
+      const owner = owners[i];
+      if (!owner || owner.closest('[aria-busy=true]') ||
+          [...owner.querySelectorAll(replyBoundary)].some(el => !el.closest(bodySelector))) return false;
+      c.owner = owner;
+    }
+    return true;
+  };
+
+  // Headings are labels, not necessarily senders. Never treat the whole
+  // wrapper, an accessibility label, a recipient list or a preview as one.
+  const unkeyedHeader = c => {
+    const {owner, body} = c;
+    const before = selector => fieldsIn(owner, selector).filter(el =>
+      el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING);
+    const headings = before(headingSelector);
+    const headers = before('header');
+    if (headings.length > 1 || headers.length > 1 ||
+        (headers.length && headings.length && !headers[0].contains(headings[0]))) return null;
+    const heading = headings[0];
+    const header = headers[0] || heading;
+    if (!header) return null;
+    const explicit = replyHeader(c, before);
+    // Allow semantic message headers in an article, or the interactive
+    // header of an expanded reply. A generic div and a date do not suffice.
+    if (!(explicit && c.article && owner.contains(c.article) && c.article.contains(header)) &&
+        (!before(contactSelector).length || !before('[aria-expanded]').length)) return null;
+    const fields = explicit || {sender:null, subject:null, date:null, date_time:null};
+    if (!explicit && heading && !heading.querySelector('a,button,[role=link],input,textarea')) {
+      const text = plain(heading, 713);
+      if (text && text.length <= 712 && !text.includes('\n')) fields.heading = text;
+    }
+    if (!fields.date) {
+      // Some Outlook layouts paint a plain date next to the heading.
+      // Keep only a whole, date-shaped field, never arbitrary nearby text.
+      const times = before(replyDate + ',time,span,div').filter(el =>
+        !el.childElementCount && !el.closest('a,button,[role=button],[role=link]'))
+        .map(el => plain(el, 101)).filter(text => text && text.length <= 100)
+        .filter(text => parseTimestamp(text) ||
+          /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu.test(text));
+      if (times.length === 1) {
+        fields.date = times[0];
+        fields.date_time = parseTimestamp(fields.date);
+      }
+    }
+    return fields.sender || fields.subject || fields.heading || fields.date_time ? fields : null;
+  };
+
+  // Bind to the exact DOM objects, not a row index, Outlook's generated
+  // element IDs or a digest of mail content. Invalidate even on a transient
+  // replacement followed by restoration of the original text or nodes.
+  const watchPane = (root, replies, fields) => {
+    let active = true;
+    const stop = () => {
+      active = false;
+      observer.disconnect();
+      ancestors.disconnect();
+      clearTimeout(timer);
+      if (globalThis.outlookGuard === guard) {
+        delete globalThis.outlookGuard;
+        handles.clear();
+      }
+    };
+    const observer = new MutationObserver(stop);
+    const path = new WeakSet();
+    const removed = records => records.some(r => [...r.removedNodes].some(el => path.has(el)));
+    const ancestors = new MutationObserver(records => { if (removed(records)) stop(); });
+    for (let el = root; el.parentNode; el = el.parentNode) {
+      path.add(el);
+      ancestors.observe(el.parentNode, {childList:true});
+    }
+    const timer = setTimeout(stop, 120000);
+    const members = new Map(replies.map((c, i) => [c.body, {owner:c.owner, fields:fields[i]}]));
+    const guard = {root, stop, members, valid:() => {
+      if (active && (!root.isConnected || observer.takeRecords().length || removed(ancestors.takeRecords()))) stop();
+      return active;
+    }};
+    observer.observe(root, {attributes:true, characterData:true, childList:true, subtree:true});
+    return guard;
+  };
+
   let reason = 'missing_body';
   let sawGroup = false;
   let candidate;
-  const pending = cause => { reason = cause; candidate = undefined; return null; };
-  const result = await wait(() => {
+  const pending = cause => {
+    candidate?.guard?.stop();
+    reason = cause;
+    candidate = undefined;
+    return null;
+  };
+  const sample = () => {
+    if (pinned && (!pinned.valid() || !current())) return fail('stale_id');
     // A virtual list may remount the clicked row. Only rebind *after* the
     // authorized click, to a unique row with both original keys and all fields.
     const list = rows();
@@ -742,15 +874,27 @@ async function inspect(request, demo) {
       return pending('binding_mismatch');
 
     const choice = item.choice;
+    const unkeyed = !!pinned || (!choice && !item.itemid && candidates.length > 1 &&
+      candidates.every(c => !c.itemid && !c.messageid));
+    if (unkeyed && root === document) return conflict('missing_pane');
+    if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return fail('stale_id');
+    if (unkeyed && !bindUnkeyed(root, candidates)) return conflict('missing_reply_key');
+    if (pinned && candidates.some(c => {
+      const expected = pinned.members.get(c.body);
+      return expected?.owner !== c.owner ||
+        JSON.stringify(unkeyedHeader(c)) !== JSON.stringify(expected.fields);
+    })) return fail('stale_id');
     const wantsItem = !!(choice || item.itemid);
-    const matches = choice
-      ? candidates.filter(c => c.itemid === choice.itemid && c.messageid === choice.messageid)
-      : item.itemid ? candidates.filter(c => c.itemid === item.itemid) : [];
+    const matches = candidates.filter(c => {
+      if (pinned) return c.owner === choice.owner && c.body === choice.body;
+      if (choice) return c.itemid === choice.itemid && c.messageid === choice.messageid;
+      return item.itemid && c.itemid === item.itemid;
+    });
     if (matches.length > 1) return conflict('duplicate_target');
     if (wantsItem && !matches.length) return pending('binding_mismatch');
     if (!wantsItem && sawGroup && candidates.length === 1) return conflict('group_changed');
     const chosen = matches[0] || (candidates.length === 1 ? candidates[0] : null);
-    if (!chosen || choice) {
+    if ((!chosen || choice) && !unkeyed) {
       // A new ID must prove the same association again, even if a duplicate
       // reply was mounted after the initial list of choices was returned.
       if (root === document) return conflict('missing_pane');
@@ -766,30 +910,35 @@ async function inspect(request, demo) {
     if (!chosen) {
       const replies = candidates.slice(0, 10);
       if (replies.some(c => c.body.closest('[aria-busy=true]'))) return pending('busy');
-      const fields = replies.map(replyHeader);
+      const fields = replies.map(c => unkeyed ? unkeyedHeader(c) : replyHeader(c));
       if (fields.some(h => !h)) return conflict('missing_reply_header');
-      const signature = JSON.stringify([candidates.map(c => [c.itemid, c.messageid]), fields]);
+      const signature = JSON.stringify([location.href, candidates.map(c => [c.itemid, c.messageid, c.convid]), fields]);
       if (candidate?.row === row && candidate.signature === signature &&
+          (!unkeyed || (candidate.guard?.root === root && candidate.guard.valid())) &&
           replies.every((c, i) => c.owner === candidate.replies[i].owner && c.body === candidate.replies[i].body)) {
         const view = currentView(), context = folderContext(), created = performance.now();
+        const guard = candidate.guard;
+        if (guard) globalThis.outlookGuard = guard;
         const choices = replies.map(({itemid, messageid, owner, body}, i) => {
           const ref = batch + '-' + i;
           handles.set(ref, {...item, row, view, context, path:location.href, created,
-            choice:{itemid, messageid, owner, body, fields:fields[i]}});
+            choice:{itemid, messageid, owner, body, guard, fields:fields[i]}});
           return {id:ref, ...fields[i]};
         });
-        return {choices, more_rendered:candidates.length > choices.length, opened:opening};
+        return {choices, snapshot_bound:!!guard, more_rendered:candidates.length > choices.length, opened:opening};
       }
       reason = 'unstable_body';
-      candidate = {row, signature, replies};
+      candidate?.guard?.stop();
+      candidate = {row, signature, replies, guard:unkeyed ? watchPane(root, replies, fields) : null};
       return null;
     }
     const {body, itemid, messageid, convid, owner} = chosen;
-    if (choice && (owner !== choice.owner || body !== choice.body ||
+    candidate?.guard?.stop();
+    if (choice && !pinned && (owner !== choice.owner || body !== choice.body ||
         JSON.stringify(replyHeader(chosen)) !== JSON.stringify(choice.fields)))
       return pending('binding_mismatch');
     const painted = el => visible(el) && !el.closest(quotes);
-    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > 1)
+    if ([...body.querySelectorAll(bodySelector)].filter(painted).length > (pinned ? 0 : 1))
       return conflict('nested_bodies');
     if ([...body.querySelectorAll(replyBoundary)].some(el => painted(el) &&
         ((el.matches('[data-itemid],[data-item-id]') && itemKey(el) !== itemid) ||
@@ -816,6 +965,12 @@ async function inspect(request, demo) {
     reason = 'unstable_body';
     candidate = {row, body, text, itemid, messageid, convid};
     return null;
-  });
-  return result || fail({reading_pane_unconfirmed: typeof reason === 'string' ? reason : diagnostic(reason)});
+  };
+  try {
+    const result = await wait(sample);
+    return result || fail({reading_pane_unconfirmed: typeof reason === 'string' ? reason : diagnostic(reason)});
+  } finally {
+    pinned?.stop();
+    if (candidate?.guard !== globalThis.outlookGuard) candidate?.guard?.stop();
+  }
 }

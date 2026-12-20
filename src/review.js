@@ -20,6 +20,10 @@ function render(payload) {
       node(card, 'b', label);
       node(card, 'pre', value ?? '—');
     }
+    if (h.heading) {
+      node(card, 'b', 'Reply heading');
+      node(card, 'pre', h.heading);
+    }
     if (h.truncated) node(card, 'b', 'Truncated header');
   };
   const describe = (title, info, allow) => {
