@@ -865,3 +865,63 @@ fn diagnostic_separates_header_and_date_ambiguity_without_exposing_labels() {
     wire["links"]["header_issues"]["text"] = json!("sensitive");
     assert!(serde_json::from_value::<PaneConflict>(wire).is_err());
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn split_headings_are_resolved_by_role_even_with_reordered_recipients_and_dates() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"
+        interactive(root);
+        for (const wrapper of root.children) {
+            const heading = wrapper.querySelector('[role=heading]');
+            const stamp = wrapper.querySelector('.stamp');
+            stamp.setAttribute('role','heading');
+            stamp.textContent = stamp.textContent.replace('Fri 1/2/2026 ', 'pt. 02.01.2026 ').replace(' AM','');
+            heading.insertAdjacentHTML('beforebegin','<h4>Do: <span role="button" aria-haspopup="dialog">Private recipient</span></h4>');
+            heading.insertAdjacentHTML('afterend','<div role="heading">Cc: Private list</div>');
+            heading.insertAdjacentHTML('beforebegin','<h3><button>Private action</button></h3>');
+        }
+        const middle = root.children[1];
+        middle.firstChild.prepend(middle.querySelector('.stamp'));
+        root.append(middle);
+    "#,
+    );
+    let choices = b.data(req).unwrap();
+    assert_eq!(choices["code"], "message_selection_required");
+    assert_eq!(choices["snapshot_bound"], true);
+    assert!(!choices.to_string().contains("Private"));
+    let headers = choices["headers"].as_array().unwrap();
+    assert!(headers.iter().all(|h| h["heading"] == "Jules Fixture"));
+    let index = headers
+        .iter()
+        .position(|h| h["date_time"] == "2026-01-02T11:20:00")
+        .unwrap();
+    assert_eq!(
+        b.data(read(&choices, index)).unwrap()["message"]["text"],
+        "Revised draft"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn two_competing_sender_headings_or_a_recipient_without_a_sender_do_not_supply_a_label() {
+    let mut b = thread();
+    for change in [
+        "const other=heading.cloneNode(true);other.firstChild.textContent='Other person';heading.after(other)",
+        "heading.insertAdjacentHTML('beforebegin','<h3>Second unclassified label</h3>')",
+        "heading.innerHTML='To: <span role=button aria-haspopup=dialog>Private recipient</span>';root.firstChild.querySelector('.stamp').remove()",
+    ] {
+        let req = unkeyed_folder(
+            &mut b,
+            &format!(
+                "interactive(root);const heading=root.firstChild.querySelector('[role=heading]');{change};"
+            ),
+        );
+        let diag = conflict(b.data(req));
+        assert_eq!(diag.cause, ConflictCause::MissingReplyHeader);
+        assert!(diag.links.unwrap().header_issues.is_some());
+        assert!(!json!(diag).to_string().contains("Private"));
+    }
+}

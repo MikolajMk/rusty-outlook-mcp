@@ -821,37 +821,72 @@ async function inspect(request, demo) {
     }
     return parseTimestamp(day + '.' + month + '.' + year + ' ' + h + ':' + minute);
   };
+  const isDisplayDate = value => {
+    const clock = /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu;
+    return value && value.length <= 100 && (replyTimestamp(value) || clock.test(value));
+  };
   const displayDates = before => {
     const times = new Set();
-    const clock = /^(?:(?:\p{L}{2,12}\.?,? )?\d{1,2}[./-]\d{1,2}(?:[./-]\d{4})?,? )?(?:[01]?\d|2[0-3]):[0-5]\d(?: [AP]M)?$/iu;
     // Outlook can put the time inside its expandable heading. Accept
     // only a complete date/time-shaped text node, never button captions,
     // a title or a substring of other prose.
-    for (const el of before(replyDate + ',time,span,div,bdi')) {
+    for (const el of before(replyDate + ',time,span,div,bdi,' + headingSelector)) {
       if (el.closest('a,[role=link],button,[role=menuitem],[role=img]') ||
           ![...el.children].every(child => child.matches('svg,[aria-hidden=true i]'))) continue;
       const value = plain(el, 101)?.replace(/\s+/g,' ');
-      if (value && value.length <= 100 && (replyTimestamp(value) || clock.test(value))) times.add(value);
+      if (isDisplayDate(value)) times.add(value);
     }
     return [...times];
   };
+  // A single reply can have several accessibility headings. Remove only
+  // recognized auxiliary fields. Two plausible authors remain ambiguous.
+  const recipientHeading = el =>
+    el.matches('[itemprop=recipient],[data-testid=recipients],[data-testid=to-recipients],[data-testid=cc-recipients]') ||
+    /^(?:to|cc|bcc|do|dw|udw)\s*:/iu.test(plain(el, 24) || '');
+  const splitHeading = (all, contacts) => {
+    const labels = [];
+    const recipients = [];
+    for (const el of all) {
+      if (recipientHeading(el)) {
+        recipients.push(el);
+        continue;
+      }
+      const text = plain(el, 713)?.replace(/\s+/g,' ');
+      if (isDisplayDate(text) && !el.querySelector('[aria-haspopup=dialog]')) continue;
+      if (!text && el.querySelector('button') && !contacts.some(c => el.contains(c))) continue;
+      labels.push(el);
+    }
+    const inRecipient = el => recipients.some(recipient => recipient.contains(el));
+    return {labels, inRecipient};
+  };
+
   const unkeyedHeader = (c, issues = null) => {
     const reject = key => {
       if (issues) issues[key] = true;
       return null;
     };
     const {owner, body} = c;
-    const before = selector => fieldsIn(owner, selector).filter(el =>
+    const leading = selector => fieldsIn(owner, selector).filter(el =>
       el.compareDocumentPosition(body) & Node.DOCUMENT_POSITION_FOLLOWING);
-    const allHeadings = before(headingSelector);
-    const headings = allHeadings.filter(el => !allHeadings.some(other => other !== el && el.contains(other)));
-    const headers = before('header');
-    if (headings.length > 1 || headers.length > 1 ||
-        (headers.length && headings.length && !headers[0].contains(headings[0])))
+    const allHeadings = leading(headingSelector);
+    const leafHeadings = allHeadings.filter(el => !allHeadings.some(other => other !== el && el.contains(other)));
+    const headers = leading('header');
+    const {labels, inRecipient} = splitHeading(leafHeadings, leading(contactSelector));
+    if (labels.length > 1 || headers.length > 1 ||
+        (headers.length && labels.length && !headers[0].contains(labels[0]))) {
+      if (issues) {
+        issues.multiple_sections ||= headers.length > 1;
+        issues.multiple_labels ||= labels.length > 1;
+        issues.separate_label ||= headers.length === 1 && labels.some(label => !headers[0].contains(label));
+        issues.multiple_contact_labels ||= labels.filter(el => el.matches(contactSelector) ||
+          el.querySelector(contactSelector)).length > 1;
+      }
       return reject('competing_headers');
-    const heading = headings[0];
+    }
+    const heading = labels[0];
     const header = headers[0] || heading;
     if (!header) return reject('no_leading_header');
+    const before = selector => leading(selector).filter(el => !inRecipient(el));
     const explicit = replyHeader(c, before);
     const contacts = before(contactSelector);
     if (!(explicit && c.article && owner.contains(c.article) && c.article.contains(header))) {
@@ -981,7 +1016,8 @@ async function inspect(request, demo) {
       const issues = unkeyed ? {
         no_leading_header:false, competing_headers:false, no_contact_control:false,
         no_disclosure_control:false, competing_dates:false, only_partial_date:false,
-        no_display_label:false
+        no_display_label:false, multiple_sections:false, multiple_labels:false,
+        separate_label:false, multiple_contact_labels:false
       } : undefined;
       const fields = replies.map(c => unkeyed ? unkeyedHeader(c, issues) : replyHeader(c));
       if (fields.some(h => !h)) return conflict('missing_reply_header', issues);

@@ -49,3 +49,9 @@ The negative cases cover a different route, an incomplete set of keys, missing o
 An authorized check of 0.13.3 confirmed a transition to the exact conversation and reached `missing_reply_header`. The app did not return choices or text. The structural report could establish that header elements were present. It could not establish which condition prevented the reader from obtaining a usable label.
 
 A synthetic header containing a contact and an action button, with the time in the expandable control, reproduces that refusal on 0.13.3. On 0.13.4 the test reads only the selected reply, excluding the action caption. Separate tests check competing recipient controls, unknown date order, invalid dates, and combinations of header and date conflicts. The diagnostic flags cover the last failed observation and reject free-form data. The synthetic reproduction alone does not establish which condition occurred on a live mailbox.
+
+## Separate headings in 0.13.5
+
+The authorized 0.13.4 check found an exact conversation match and reported `missing_reply_header` with `competing_headers`. At least one reply had multiple headings or conflicting header boundaries. This check preceded date extraction. No reply handles or text were released. The cause does not reveal what the headings meant.
+
+A fixture with separate headings for a contact, recipients, an action and a time reproduces that diagnostic on 0.13.4. The new reader can exclude recognized auxiliary fields and use the single remaining label. The fixture varies both heading order and reply order. Two plausible authors, an unclassified competing label or a recipient alone still prevent selection. The fixture does not establish that the real Outlook layout has these particular fields.

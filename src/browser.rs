@@ -303,6 +303,10 @@ struct HeaderIssues {
     competing_dates: bool,
     only_partial_date: bool,
     no_display_label: bool,
+    multiple_sections: bool,
+    multiple_labels: bool,
+    separate_label: bool,
+    multiple_contact_labels: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
