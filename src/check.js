@@ -97,17 +97,22 @@ async function inspect(request, demo) {
   // painted name so user folders such as "Archive 2025" stay distinct.
   const withoutBadge = name => {
     if (name.length > 256) return name;
-    const suffix = /(?:\s*\(\d[\d,. ]{0,15}\)|\n\s*\d+|[,\s•]+\d[\d,. ]{0,15}\s+(?:unread(?: (?:items?|messages?|emails?))?|new(?: messages?)?|total(?: items?| messages?)?|items?|messages?|nieprzeczytan(?:a|e|ych)(?: wiadomoś(?:ć|ci))?))$/i;
+    const suffix = /(?:\s*\(\d[\d,. ]{0,15}\)|\n\s*\d+|[,\s•–-]+\d[\d,. ]{0,15}\s+(?:unread(?: (?:items?|messages?|emails?))?|new(?: messages?)?|total(?: items?| messages?)?|(?:items?|messages?|emails?)(?: remaining| unread)?|nieprzeczytan(?:a|e|ych)(?: wiadomoś(?:ć|ci))?))$/i;
     let value = name.replace(/,\s*(?:selected|wybrano)$/i,'').trim();
     for (let i=0;i<2;++i) value = value.replace(suffix,'').trim();
     return value;
   };
   const controlName = el => {
     const painted = el.matches('[role=treeitem]') ? folderText(el) : el.innerText;
-    const name = withoutBadge((el.getAttribute('aria-label') || painted || '').trim().toLowerCase());
+    const name = withoutBadge((el.getAttribute('aria-label') || painted || '')
+      .replace(/[\u00a0\u202f]/g,' ').trim().toLowerCase());
     if (name.length > 256) return '';
     const counted = /^(.+?)(?:[,\s•]+\d+|,\s*folder)$/.exec(name);
     if (counted && counted[1] === withoutBadge(painted.trim().toLowerCase())) return counted[1];
+    // Alternate accessible counters, e.g. "Inbox, unread: 15". Require
+    // a separate exact painted label and a complete counter expression.
+    const counter = /^(.+?)[,\s•–-]+(?:unread(?: items?| messages?| emails?)?|items?|messages?|nieprzeczytane)\s*:?\s*\d[\d,. ]{0,15}$/i.exec(name);
+    if (counter && counter[1] === withoutBadge(painted.trim().toLowerCase())) return counter[1];
     return name;
   };
   const tabName = el => {
@@ -117,16 +122,21 @@ async function inspect(request, demo) {
     return null;
   };
   // Only an unambiguous Focused/Other pair in the same tab strip can be used.
+  const activeTab = el => (el.getAttribute('aria-selected') ?? el.getAttribute('aria-pressed')) === 'true';
   const inboxTabs = () => {
-    const tabs = controls('[role=tablist] [role=tab]').filter(tabName);
+    const strip = '[role=tablist],[role=group],[role=toolbar]';
+    const tabs = controls('[role=tablist] [role=tab],:is([role=tablist],[role=group],[role=toolbar]) ' +
+      ':is(button,[role=button])[aria-pressed]').filter(tabName);
     if (tabs.length !== 2 || tabName(tabs[0]) === tabName(tabs[1]) ||
-        tabs[0].closest('[role=tablist]') !== tabs[1].closest('[role=tablist]')) return [];
+        tabs[0].closest(strip) !== tabs[1].closest(strip) ||
+        tabs.some(el => el.hasAttribute('aria-pressed') && el.hasAttribute('aria-selected') &&
+          el.getAttribute('aria-pressed') !== el.getAttribute('aria-selected'))) return [];
     return tabs;
   };
   // Keep the selected tab's list separate when Outlook leaves two panels
   // mounted during a transition. A dangling association is not a fallback.
   const listRoot = () => {
-    const active = inboxTabs().filter(el => el.getAttribute('aria-selected') === 'true');
+    const active = inboxTabs().filter(activeTab);
     if (!active.length || results()) return document;
     if (active.length !== 1) return null;
     const id = active[0].getAttribute('aria-controls')?.trim();
@@ -134,12 +144,25 @@ async function inspect(request, demo) {
     const panel = document.getElementById(id);
     return shell(panel) && !panel.closest('[role=option]') ? panel : null;
   };
-  const folderName = el => {
-    const name = controlName(el);
+  const builtinName = name => {
     if (['inbox','skrzynka odbiorcza','odebrane'].includes(name)) return 'inbox';
     if (['sent items','sent','elementy wysłane','wysłane'].includes(name)) return 'sent';
     if (['archive','archiwum'].includes(name)) return 'archive';
     return 'unknown';
+  };
+  const folderName = el => {
+    const name = controlName(el);
+    const builtin = builtinName(name);
+    if (builtin !== 'unknown') return builtin;
+    // Some trees paint the unread badge in a sibling without a space.
+    // Never strip a year or count from an arbitrary folder name.
+    if (el.hasAttribute('aria-label')) return 'unknown';
+    const own = [...el.querySelectorAll('span,bdi,div')].filter(n =>
+      !n.childElementCount && n.closest('[role=treeitem]') === el && visible(n) &&
+      !n.closest('button,a,[role=button],[role=img],[role=menu]') && n.innerText.trim());
+    if (own.length !== 2 || !/^\d[\d,. ]{0,15}$/.test(own[1].innerText.trim())) return 'unknown';
+    const label = own[0].innerText.trim().toLowerCase();
+    return name === label + own[1].innerText.trim() ? builtinName(label) : 'unknown';
   };
   const folderItems = () => controls('[role=tree] [role=treeitem]');
   const folderSelected = el => el.getAttribute('aria-selected') === 'true' ||
@@ -151,22 +174,43 @@ async function inspect(request, demo) {
     const value = a ?? b;
     return value?.trim() ? value : null;
   };
-  const folderContext = () => JSON.stringify(selectedFolders().map(folderKey));
+  // An unkeyed, selectable row can only be identified by the original node
+  // in this isolated world. Do not synthesize identity from a name or index.
+  const folderNodes = globalThis.outlookFolderNodes ??= new WeakMap();
+  const nodeKey = el => {
+    if (!folderNodes.has(el)) folderNodes.set(el, crypto.getRandomValues(new Uint32Array(4)).join('-'));
+    return folderNodes.get(el);
+  };
+  const hasKey = el => el.matches('[data-folderid],[data-folder-id]');
+  // Opening a message can update an unread badge. Keep a stable private
+  // folder key independent of that counter. For unkeyed controls require
+  // both the same node and the same built-in identity or painted path label.
+  const folderContext = () => JSON.stringify(selectedFolders().map(el => {
+    const key = folderKey(el);
+    if (key) return [key];
+    const name = folderName(el);
+    return [null,nodeKey(el),name === 'unknown' ? folderText(el) : name];
+  }));
+  const folderRoute = () => {
+    const part = location.pathname.match(/^\/(?:mail|owa)\/(?:[^/]+\/)?(inbox|sentitems|archive)(?:\/|$)/i)?.[1]?.toLowerCase();
+    return part === 'sentitems' ? 'sent' : part;
+  };
   const currentView = () => {
     const search_active = results();
     if (search_active) return { folder:'unknown', tab:'unknown', search_active };
-    const part = location.pathname.match(/^\/(?:mail|owa)\/(?:[^/]+\/)?(inbox|sentitems|archive)(?:\/|$)/i)?.[1]?.toLowerCase();
-    const route = part === 'sentitems' ? 'sent' : part;
+    const route = folderRoute();
     const selected = selectedFolders();
-    if (selected.some(el => el.matches('[data-folderid],[data-folder-id]') && !folderKey(el)))
+    if (selected.some(el => hasKey(el) && !folderKey(el)))
       return {folder:'unknown',tab:'unknown',search_active};
-    if (selected.some(el => folderKey(el) && folderName(el) === 'unknown')) {
-      return {folder:!route && selected.length === 1 ? 'custom' : 'unknown',tab:'unknown',search_active};
+    if (selected.some(el => folderName(el) === 'unknown')) {
+      const custom = !route && selected.length === 1 && (folderKey(selected[0]) ||
+        globalThis.outlookSelectedFolder === selected[0]);
+      return {folder:custom ? 'custom' : 'unknown',tab:'unknown',search_active};
     }
     const known = new Set(selected.map(folderName).filter(name => name !== 'unknown'));
     if (route) known.add(route);
     const folder = known.size === 1 ? [...known][0] : 'unknown';
-    const tabs = folder === 'inbox' ? inboxTabs().filter(el => el.getAttribute('aria-selected') === 'true') : [];
+    const tabs = folder === 'inbox' ? inboxTabs().filter(activeTab) : [];
     return {folder, tab:tabs.length === 1 ? tabName(tabs[0]) : 'unknown', search_active};
   };
   const observe = () => {
@@ -189,6 +233,7 @@ async function inspect(request, demo) {
   const handles = globalThis.outlookHandles ??= new Map();
   const clearHandles = () => {
     globalThis.outlookGuard?.stop();
+    delete globalThis.outlookRevoked;
     handles.clear();
   };
   // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
@@ -255,23 +300,28 @@ async function inspect(request, demo) {
   };
   const subjectSelector = '[data-testid=subject], .TtcXM';
   const dateSelector = '[data-testid=date], .qq2gS';
-  const recipientSelector = '[data-testid=recipient],[data-testid=recipient-name],[data-testid=to-recipients],[data-testid=message-recipient]';
-  const addressField = (row, subject, sent, recipient = false) => {
+  const recipientSelector = '[data-testid=recipient],[data-testid=recipients],[data-testid=recipient-name],' +
+    '[data-testid=to-recipients],[data-testid=message-recipient],[itemprop=recipient] [itemprop=name]';
+  const senderSelector = '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
+  const addressFields = (row, subject, sent) => {
     const excluded = subjectSelector + ', ' + dateSelector + ', [data-testid*=preview i], ' +
       '[data-testid*=snippet i], [role=button], button, a, [role=img], [role=checkbox], [role=menuitem]';
     const safe = el => shell(el) && !el.closest(excluded) && !el.querySelector(excluded);
-    const selector = recipient ? recipientSelector :
-      '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
-    const explicit = [...row.querySelectorAll(selector)].filter(safe);
-    if (explicit.length) return explicit.length === 1 ? explicit[0] : null;
-    // A generic display name in Sent does not establish a sender or recipient.
-    if (!subject || sent || recipient) return null;
+    const explicit = selector => [...row.querySelectorAll(selector)].filter(safe);
+    const senders = explicit(senderSelector);
+    const recipients = sent ? explicit(recipientSelector) : [];
+    const fields = {sender:senders.length === 1 ? plain(senders[0],712) : null};
+    if (recipients.length === 1) fields.recipient = plain(recipients[0],712);
+    if (!subject || senders.length || recipients.length) return fields;
     const candidates = [...row.querySelectorAll('span[title], div[title], bdi[title]')].filter(el =>
       (el.compareDocumentPosition(subject) & Node.DOCUMENT_POSITION_FOLLOWING) &&
       !el.contains(subject) && !el.querySelector('[title]') && safe(el) &&
       !el.closest(recipientSelector) && !el.querySelector(recipientSelector) &&
       [...el.children].every(child => child.matches('span,bdi,b,strong')) && plain(el, 712));
-    return candidates.length === 1 ? candidates[0] : null;
+    // The Sent list often has a single painted name without any role.
+    // Let clients filter by it without inventing a sender or recipient.
+    if (candidates.length === 1) fields[sent ? 'display_name' : 'sender'] = plain(candidates[0],712);
+    return fields;
   };
   const dateField = row => {
     const matches = [...row.querySelectorAll(dateSelector + ',[data-testid=message-date],time[datetime]')]
@@ -346,13 +396,10 @@ async function inspect(request, demo) {
   const header = (row, view = currentView()) => {
     const subject = row.querySelector(subjectSelector);
     const sent = view.folder === 'sent';
-    const sender = addressField(row, subject, sent);
-    const recipient = sent && addressField(row, subject, true, true);
     const date = dateField(row);
     // Never use the complete row or aria-label: they can include a preview.
     return {
-      sender: plain(sender, 712),
-      ...(recipient ? {recipient:plain(recipient, 712)} : {}),
+      ...addressFields(row,subject,sent),
       subject: plain(subject, 762),
       date: plain(date, 612), date_time: timestamp(date)
     };
@@ -406,13 +453,37 @@ async function inspect(request, demo) {
       const displayPath = path => JSON.stringify(path.map(name =>
         name.normalize('NFKC').replaceAll('<','‹').replaceAll('>','›').toLowerCase()));
       const rejected = {unrecognized_tree:0, incomplete_path:0, missing_key:0, missing_label:0, unavailable_control:0};
+      const structure = {
+        visible:shown.size, keyed:0, groups:0, node_bound:0, selected:0,
+        recognized_selected:0, route:folderRoute() || 'unknown', inbox_tabs:inboxTabs().length
+      };
+      for (const el of shown) {
+        if (folderKey(el)) structure.keyed++;
+        if (folderSelected(el)) {
+          structure.selected++;
+          if (folderName(el) !== 'unknown') structure.recognized_selected++;
+        }
+      }
       let collapsed = 0;
       // Preserve holes in flat ARIA trees. Even a hidden or disabled row
       // ends its preceding sibling's branch. It cannot supply an ancestor.
       for (const owner of document.querySelectorAll('[role=tree]')) {
         const stack = [];
-        for (const el of owner.querySelectorAll('[role=treeitem]')) {
-          if (el.closest('[role=tree]') !== owner) continue;
+        const nodes = [...owner.querySelectorAll('[role=treeitem]')].filter(el =>
+          el.closest('[role=tree]') === owner);
+        // A mailbox heading can itself be marked aria-selected=false.
+        // Distinguish such a heading from a folder that lost its key by
+        // requiring a built-in mailbox branch directly underneath it.
+        const mailboxRoots = new Set();
+        let top;
+        for (const el of nodes) {
+          const parent = el.parentElement.closest('[role=treeitem]');
+          const level = el.getAttribute('aria-level');
+          if (!parent && (!level || level === '1')) top = el;
+          else if (top && (parent === top || (!parent && level === '2')) &&
+              shown.has(el) && folderName(el) !== 'unknown') mailboxRoots.add(top);
+        }
+        for (const el of nodes) {
           const parent = el.parentElement.closest('[role=treeitem]');
           const explicit = el.getAttribute('aria-level');
           const depth = parent ? stack.findIndex(node => node.el === parent) + 1 : 0;
@@ -431,32 +502,50 @@ async function inspect(request, demo) {
               stack.some(node => node.closed)) { rejected.incomplete_path++; continue; }
           const builtin = folderName(el) !== 'unknown';
           const key = folderKey(el);
-          if (!key) { if (!builtin) rejected.missing_key++; continue; }
           if (el.matches('[disabled],[aria-disabled=true]') || el.closest('a,form,[role=button]')) {
             rejected.unavailable_control++; continue;
+          }
+          const selectable = el.matches('[aria-selected=true],[aria-selected=false],[aria-current=true],[aria-current=page]');
+          const expansion = el.matches('[aria-expanded=true],[aria-expanded=false]');
+          const group = level === 1 && !builtin && !hasKey(el) && !folderSelected(el) &&
+            (expansion ? !selectable || mailboxRoots.has(el) :
+              !el.hasAttribute('aria-expanded') && !selectable && mailboxRoots.has(el));
+          if (group) {
+            // Omit account headings from client-visible paths. Keep the
+            // node and its private label in the chain, including after click.
+            structure.groups++;
+            stack.push({el,key:null,group:true,closed,name:folderText(el),label:el.getAttribute('aria-label')});
+            continue;
+          }
+          if (!key && (hasKey(el) || (!builtin && !(selectable && stack[0]?.group)))) {
+            rejected.missing_key++; continue;
           }
           const name = folderText(el);
           if (!name || name.length > 256) { rejected.missing_label++; continue; }
           stack.push({el,key,name,closed});
-          keys.set(key,(keys.get(key) || 0) + 1);
+          if (key) keys.set(key,(keys.get(key) || 0) + 1);
           if (builtin) continue;
-          if (!el.matches('[aria-selected=true],[aria-selected=false],[aria-current=true],[aria-current=page]')) {
+          if (!selectable) {
             rejected.unavailable_control++; continue;
           }
-          const path = stack.map(node => node.name);
+          if (!key) structure.node_bound++;
+          const path = stack.filter(node => !node.group).map(node => node.name);
           const identity = displayPath(path);
           counts.set(identity, (counts.get(identity) || 0) + 1);
           entries.push({el,key,path,identity,chain:stack.slice(),collapsed:closed,selected:folderSelected(el)});
         }
       }
-      const unique = entry => counts.get(entry.identity) === 1 && entry.chain.every(node => keys.get(node.key) === 1);
+      const unique = entry => counts.get(entry.identity) === 1 &&
+        entry.chain.every(node => !node.key || keys.get(node.key) === 1);
       const unavailable = Object.values(rejected).reduce((sum,n) => sum+n,0);
-      return {entries,unique,collapsed,unavailable,rejected};
+      return {entries,unique,collapsed,unavailable,rejected,structure};
     };
-    const samePath = (a,b) => a.identity === b.identity &&
-      a.chain.every((node,i) => node.key === b.chain[i].key && node.name === b.chain[i].name);
+    const sameDestination = (a,b) => a.key ? a.key === b.key : !b.key && a.el === b.el;
+    const samePath = (a,b) => a.identity === b.identity && a.chain.length === b.chain.length &&
+      a.chain.every((node,i) => sameDestination(node,b.chain[i]) && node.name === b.chain[i].name &&
+        node.group === b.chain[i].group && node.label === b.chain[i].label);
     const info = (entry,folder_id) => ({folder_id,path:entry.path,selected:entry.selected,collapsed:entry.collapsed});
-    const {entries,unique,collapsed,unavailable,rejected} = tree();
+    const {entries,unique,collapsed,unavailable,rejected,structure} = tree();
     if (action === 'folders') {
       folderHandles.clear();
       const page = entries.slice(request.offset,request.offset+limit).map((entry,i) => {
@@ -465,10 +554,10 @@ async function inspect(request, demo) {
         folderHandles.set(ref,{...entry,href:location.href,created:performance.now()});
         return info(entry,ref);
       });
-      return {entries:page,total:entries.length,collapsed,unavailable,rejected};
+      return {entries:page,total:entries.length,collapsed,unavailable,rejected,structure};
     }
     const saved = folderHandles.get(id);
-    const matches = saved && entries.filter(entry => entry.key === saved.key);
+    const matches = saved && entries.filter(entry => sameDestination(saved,entry));
     if (!saved || busy() || saved.href !== location.href || performance.now()-saved.created >= 120000 ||
         matches.length !== 1 || !unique(matches[0]) || !samePath(saved,matches[0]) ||
         saved.chain.some((node,i) => node.el !== matches[0].chain[i].el)) return fail('stale_folder');
@@ -486,16 +575,20 @@ async function inspect(request, demo) {
       const current = rows();
       const selected = selectedFolders();
       const now = tree();
-      const destination = now.entries.find(entry => entry.selected && entry.key === saved.key);
+      const destination = now.entries.find(entry => entry.selected && sameDestination(saved,entry));
       const marker = !current.length && emptyResult(true);
-      if (busy() || status.state !== 'mail_list' || status.view.search_active || status.view.folder !== 'custom' ||
+      if (busy() || status.state !== 'mail_list' || status.view.search_active || folderRoute() ||
           selected.length !== 1 || !destination || selected[0] !== destination.el ||
           !now.unique(destination) || !samePath(saved,destination) ||
           (current.length ? before && sameMail(before,current) : !marker || (change && marker === oldEmpty))) {
         candidate = null;
         return null;
       }
-      if (candidate && same(candidate,current)) return status;
+      if (candidate && same(candidate,current)) {
+        globalThis.outlookSelectedFolder = destination.el;
+        const result = observe();
+        return result.view.folder === 'custom' ? result : null;
+      }
       candidate = capture(current);
       return null;
     });
@@ -590,10 +683,18 @@ async function inspect(request, demo) {
     const previous = globalThis.outlookSearch;
     globalThis.outlookSearch = undefined;
     const initial = rows();
+    // Repeated verified searches can survive virtualization. Never apply
+    // this shortcut to a different query, a missing key or a changed scope.
+    const verifiedRows = () => {
+      if (same(previous.rows, initial)) return true;
+      const ids = previous.rows.map(row => row.key);
+      return ids.length === initial.length && ids.every(Boolean) && new Set(ids).size === ids.length &&
+        initial.every((row,i) => key(row) === ids[i]);
+    };
     if (input.value === query && previous?.query === query && previous.path === location.href &&
-        previous.input === input && same(previous.rows, initial) && results() && !busy() &&
+        previous.context === folderContext() && previous.input === input && verifiedRows() && results() && !busy() &&
         (initial.length || emptyResult())) {
-      globalThis.outlookSearch = previous;
+      globalThis.outlookSearch = {...previous,rows:capture(initial)};
       return snapshot(initial);
     }
     input.focus();
@@ -632,21 +733,40 @@ async function inspect(request, demo) {
       return null;
     });
     if (!found) return fail('search_unconfirmed');
-    globalThis.outlookSearch = {query, input, path: location.href, rows: capture(found)};
+    globalThis.outlookSearch = {query, input, path: location.href, context:folderContext(), rows: capture(found)};
     return snapshot(found);
   }
   if (action !== 'read' && action !== 'describe') return fail('unsupported');
   const item = handles.get(id);
+  const revoked = globalThis.outlookRevoked;
+  const expired = reason => fail({snapshot_changed:reason});
+  if (!item) return revoked?.ids.has(id) ? expired(revoked.reason) : fail('stale_id');
+  const pinned = item.choice?.guard;
+  const selected = row => row.getAttribute('aria-selected') === 'true';
   const matchesKey = row => convKey(row) === item.convid && itemKey(row) === item.itemid;
   const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
-  const current = () => item && performance.now() - item.created < 120000 &&
-    item.path === location.href && item.context === folderContext() && JSON.stringify(item.view) === JSON.stringify(currentView()) &&
-    rows().includes(item.row) &&
-    matchesKey(item.row) && matchesHeader(item.row);
-  if (busy() || !current()) return fail('stale_id');
-  const selected = row => row.getAttribute('aria-selected') === 'true';
-  const pinned = item.choice?.guard;
-  if (item.choice && (!selected(item.row) || (pinned && !pinned.valid()))) return fail('stale_id');
+  const invalidation = () => {
+    if (performance.now() - item.created >= 120000) return 'expired';
+    if (busy()) return 'loading';
+    if (item.path !== location.href) return 'route';
+    if (item.context !== folderContext() || JSON.stringify(item.view) !== JSON.stringify(currentView())) return 'view';
+    if (pinned && !pinned.valid()) return pinned.reason;
+    const list = rows();
+    // Virtualization may remount a selected search row after the thread
+    // has opened. Only a pinned reply has independent, continuously watched
+    // pane evidence. Never rebind a list handle or initiate a second click.
+    if (pinned && !item.row.isConnected) {
+      const replacements = list.filter(matchesKey);
+      if (replacements.length !== 1 || !selected(replacements[0]) || !matchesHeader(replacements[0]))
+        return 'row';
+      item.row = replacements[0];
+    }
+    if (!list.includes(item.row) || !matchesKey(item.row) || !matchesHeader(item.row)) return 'row';
+    if (item.choice && (!selected(item.row) || list.filter(selected).length !== 1)) return 'selection';
+    return null;
+  };
+  const issue = invalidation();
+  if (issue) return pinned ? expired(issue) : fail('stale_id');
   if (action === 'describe') return { id, ...(item.choice?.fields || item.fields) };
   // Consume the entire batch, keeping a selected reply under observation
   // until the second stable sample has been read.
@@ -664,7 +784,7 @@ async function inspect(request, demo) {
   const articleSelector = 'article,[role=article],[role=listitem]';
   const replyBoundary = [...itemAttrs, ...messageAttrs].map(name => '[' + name + ']').join(',');
   const conversationBoundary = convAttrs.map(name => '[' + name + ']').join(',');
-  const replySender = '[data-testid=sender],[data-testid=sender-name],[data-testid=message-sender],[itemprop=sender] [itemprop=name]';
+  const replySender = senderSelector;
   const replySubject = subjectSelector + ',[data-testid=message-subject],[itemprop=headline]';
   const replyDate = dateSelector + ',time[datetime],[data-testid=message-date],[itemprop=dateSent]';
   const headerMarkers = replySender + ',' + replySubject + ',' + replyDate;
@@ -1007,41 +1127,67 @@ async function inspect(request, demo) {
   // by restoration of the original text or nodes invalidates a choice.
   const watchPane = (root, replies, fields) => {
     let active = true;
-    const stop = () => {
+    const stop = reason => {
+      if (!active) return;
       active = false;
+      guard.reason = reason || 'pane';
       observer.disconnect();
       ancestors.disconnect();
       clearTimeout(timer);
       if (globalThis.outlookGuard === guard) {
         delete globalThis.outlookGuard;
+        if (reason && handles.size) globalThis.outlookRevoked = {ids:new Set(handles.keys()),reason};
         handles.clear();
       }
     };
-    // A window focus change can restyle the pane. Ignore only chrome
-    // decoration outside mail content. All members, labels and visibility
-    // are independently verified again at read time.
-    const changed = records => records.some(r => {
-      if (r.type === 'attributes' && r.attributeName === 'class' && r.target === root) return false;
-      if (r.type === 'childList' && r.target.matches('header') && !r.target.closest(bodySelector) &&
-          [...r.addedNodes, ...r.removedNodes].every(el => el instanceof HTMLButtonElement &&
-            !el.hasChildNodes() && !el.attributes.length)) return false;
-      return true;
+    const marker = [bodySelector,replyBoundary,conversationBoundary,headerMarkers,headingSelector,
+      contactSelector,'[aria-expanded]','time',articleSelector].join(',');
+    const decoration = el => el instanceof HTMLButtonElement && !el.matches(marker) &&
+      !el.querySelector(marker) && !replies.some(c => el.contains(c.body));
+    const changed = records => {
+      for (const r of records) {
+        // A body edit, even an edit undone before the next microtask,
+        // always retires the whole set. No message text is cached here.
+        if (replies.some(c => c.body.contains(r.target)))
+          return r.type === 'attributes' ? 'body_attribute' : 'body_content';
+        if (r.type === 'attributes') {
+          if (['aria-description','aria-describedby','tabindex','data-is-focus-visible'].includes(r.attributeName)) continue;
+          if (r.attributeName === 'class' && !r.target.matches('.qq2gS,.TtcXM') &&
+              !/(^|\s)(qq2gS|TtcXM)(\s|$)/.test(r.oldValue || '')) continue;
+          if (r.attributeName === 'title' && r.target.matches('button,[role=button]') &&
+              !r.target.matches(marker)) continue;
+          return 'pane_attribute';
+        }
+        if (r.type === 'childList') {
+          const nodes = [...r.addedNodes, ...r.removedNodes];
+          if (r.target.closest('header,[role=toolbar],[data-testid=message-header]') &&
+              nodes.every(decoration)) continue;
+          return 'pane_structure';
+        }
+        return 'header_text';
+      }
+      return null;
+    };
+    const observer = new MutationObserver(records => {
+      const reason = changed(records);
+      if (reason) stop(reason);
     });
-    const observer = new MutationObserver(records => { if (changed(records)) stop(); });
     const path = new WeakSet();
     const removed = records => records.some(r => [...r.removedNodes].some(el => path.has(el)));
-    const ancestors = new MutationObserver(records => { if (removed(records)) stop(); });
+    const ancestors = new MutationObserver(records => { if (removed(records)) stop('pane'); });
     for (let el = root; el.parentNode; el = el.parentNode) {
       path.add(el);
       ancestors.observe(el.parentNode, {childList:true});
     }
-    const timer = setTimeout(stop, 120000);
+    const timer = setTimeout(() => stop('expired'), 120000);
     const members = new Map(replies.map((c, i) => [c.body, {owner:c.owner, fields:fields[i]}]));
     const guard = {root, stop, members, valid:() => {
-      if (active && (!root.isConnected || changed(observer.takeRecords()) || removed(ancestors.takeRecords()))) stop();
+      if (active && (!root.isConnected || removed(ancestors.takeRecords()))) stop('pane');
+      const reason = active && changed(observer.takeRecords());
+      if (reason) stop(reason);
       return active;
     }};
-    observer.observe(root, {attributes:true, characterData:true, childList:true, subtree:true});
+    observer.observe(root, {attributes:true, attributeOldValue:true, characterData:true, childList:true, subtree:true});
     return guard;
   };
 
@@ -1055,7 +1201,10 @@ async function inspect(request, demo) {
     return null;
   };
   const sample = () => {
-    if (pinned && (!pinned.valid() || !current())) return fail('stale_id');
+    if (pinned) {
+      const issue = invalidation();
+      if (issue) return expired(issue);
+    }
     // A virtual list may remount the clicked row. Only rebind *after* the
     // authorized click, to a unique row with both original keys and all fields.
     const list = rows();
@@ -1082,13 +1231,13 @@ async function inspect(request, demo) {
     const unkeyed = !!pinned || (!choice && !item.itemid && candidates.length > 1 &&
       candidates.every(c => !c.itemid && !c.messageid));
     if (unkeyed && root === document) return conflict('missing_pane');
-    if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return fail('stale_id');
+    if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return expired('membership');
     if (unkeyed && !bindUnkeyed(root, candidates)) return conflict('missing_reply_key');
     if (pinned && candidates.some(c => {
       const expected = pinned.members.get(c.body);
       return expected?.owner !== c.owner ||
         JSON.stringify(unkeyedHeader(c)) !== JSON.stringify(expected.fields);
-    })) return fail('stale_id');
+    })) return expired('reply_header');
     const wantsItem = !!(choice || item.itemid);
     const matches = candidates.filter(c => {
       if (pinned) return c.owner === choice.owner && c.body === choice.body;
@@ -1127,6 +1276,10 @@ async function inspect(request, demo) {
       if (candidate?.row === row && candidate.signature === signature &&
           (!unkeyed || (candidate.guard?.root === root && candidate.guard.valid())) &&
           replies.every((c, i) => c.owner === candidate.replies[i].owner && c.body === candidate.replies[i].body)) {
+        // Outlook can paint headers first and hydrate buttons and remote
+        // content several frames later. Start the lifetime only after a
+        // quiet interval. Once issued, a handle can never follow a new body.
+        if (unkeyed && performance.now() - candidate.since < 350) return null;
         const view = currentView(), context = folderContext(), created = performance.now();
         const guard = candidate.guard;
         if (guard) globalThis.outlookGuard = guard;
@@ -1140,7 +1293,8 @@ async function inspect(request, demo) {
       }
       reason = 'unstable_body';
       candidate?.guard?.stop();
-      candidate = {row, signature, replies, guard:unkeyed ? watchPane(root, replies, fields) : null};
+      candidate = {row, signature, replies, since:performance.now(),
+        guard:unkeyed ? watchPane(root, replies, fields) : null};
       return null;
     }
     const {body, itemid, messageid, convid, owner} = chosen;

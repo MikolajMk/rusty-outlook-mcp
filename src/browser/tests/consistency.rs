@@ -450,3 +450,90 @@ fn sent_recipients_are_separate_and_conflicting_senders_are_unknown() {
     app(&mut b, "list.firstChild.firstChild.textContent='Changed'");
     assert!(matches!(b.describe(id), Err(Failure::StaleId)));
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeated_verified_queries_survive_virtualization_without_resubmitting_or_reusing_handles() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    let page = b.headers("search", 1, Some("Ada".into())).unwrap();
+    let id = page["headers"][0]["id"].as_str().unwrap();
+    app(
+        &mut b,
+        r#"{
+        window.calls=0;
+        document.querySelector('input').onkeydown=()=>{window.calls++};
+        render('Ada');
+    }"#,
+    );
+    let repeat = b.headers("search", 10, Some("Ada".into())).unwrap();
+    assert_eq!(repeat["returned_rows"], 2);
+    assert_ne!(repeat["headers"][0]["id"], id);
+    assert!(matches!(b.describe(id), Err(Failure::StaleId)));
+    app(
+        &mut b,
+        "if(window.calls)throw Error('query repeated');render('Friday')",
+    );
+    assert_eq!(
+        b.headers("search", 1, Some("Ada".into())),
+        Err(Failure::SearchUnconfirmed)
+    );
+    app(
+        &mut b,
+        "if(window.calls!==1)throw Error('unverified reuse')",
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn sent_display_names_are_filterable_without_claiming_an_address_role() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    b.change_view(Destination::Sent, || Ok(())).unwrap();
+    app(
+        &mut b,
+        "list.firstChild.firstChild.title='private@example.invalid'",
+    );
+    let p = b.headers("list", 1, Some("sam".into())).unwrap();
+    let h = &p["headers"][0];
+    assert!(h["sender"].is_null() && h["recipient"].is_null());
+    assert_eq!(h["display_name"], "Sam Example");
+    assert!(!p.to_string().contains("private@"));
+    app(
+        &mut b,
+        "list.firstChild.prepend(list.firstChild.firstChild.cloneNode(true))",
+    );
+    assert_eq!(
+        b.headers("list", 1, Some("sam".into())).unwrap()["returned_rows"],
+        0
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn inbox_distinguishes_badges_and_pressed_tabs_from_conflicting_controls() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    app(
+        &mut b,
+        r#"{
+        go(folders[0],tabs[0]);
+        folders[0].innerHTML='<span>Inbox</span><span>38</span>';
+        tabs[0].parentNode.setAttribute('role','group');
+        for (const t of tabs) {
+            t.removeAttribute('role'); t.removeAttribute('aria-selected');
+            t.setAttribute('aria-pressed',String(t===tabs[0]));
+        }
+    }"#,
+    );
+    let s = inbox(&mut b, json!({"action":"status"})).unwrap();
+    assert_eq!(s["view"]["folder"], "inbox");
+    assert_eq!(s["view"]["tab"], "focused");
+    app(&mut b, "tabs[1].setAttribute('aria-selected','true')");
+    assert_eq!(
+        inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["tab"],
+        "unknown"
+    );
+    app(&mut b, "folders[0].setAttribute('aria-label','Loading')");
+    assert_eq!(
+        inbox(&mut b, json!({"action":"status"})).unwrap()["view"]["folder"],
+        "unknown"
+    );
+}

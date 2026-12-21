@@ -268,3 +268,104 @@ fn nested_inbox_uses_its_own_name_and_preserves_every_parent() {
     assert!(p["folders"][1]["folder_id"].is_string());
     assert_eq!(p["unavailable"], 0);
 }
+
+#[test]
+#[ignore = "offline Chrome"]
+fn mailbox_sections_do_not_hide_rule_folders_or_leak_account_labels() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        r#"{
+        const tree=document.querySelector('[role=tree]');
+        tree.replaceChildren();
+        for(let i=0;i<4;i++){
+            const root=document.createElement('div');
+            root.setAttribute('role','treeitem'); root.setAttribute('aria-level','1');
+            root.setAttribute('aria-expanded','true'); root.textContent='Private heading '+i;
+            if(!i) root.setAttribute('aria-selected','false');
+            tree.append(root);
+            for(let j=0;j<[9,8,7,6][i];j++){
+                const row=document.createElement('div');
+                row.setAttribute('role','treeitem');row.setAttribute('aria-level','2');
+                row.setAttribute('aria-selected',String(!i && !j));
+                if(j===4) row.setAttribute('aria-expanded','false');
+                row.dataset.folderid='opaque-'+i+'-'+j;
+                row.textContent=(!i && j===0)?'Inbox':(!i && j===1)?'Archive':j===2?'Shared':'Alerts '+i+' '+j;
+                if(!i && !j)row.setAttribute('aria-label','Inbox, 15 items remaining');
+                tree.append(row);
+            }
+        }
+    }"#,
+    );
+    let p = list(&mut b, 0);
+    assert_eq!(p["rendered_folders"], 28);
+    assert_eq!(p["unavailable"], 0);
+    assert_eq!(p["structure"]["groups"], 4);
+    assert_eq!(p["structure"]["visible"], 34);
+    assert_eq!(p["structure"]["keyed"], 30);
+    assert_eq!(p["collapsed"], 4);
+    assert!(!p.to_string().contains("Private heading"));
+    assert!(!p.to_string().contains("opaque-"));
+    let entries = p["folders"].as_array().unwrap();
+    assert_eq!(
+        entries.iter().filter(|f| f["folder_id"].is_null()).count(),
+        4
+    );
+    assert!(
+        entries
+            .iter()
+            .all(|f| f["path"].as_array().unwrap().len() == 1)
+    );
+    let req = folder(&entries[1]["folder_id"]);
+    consistency::app(
+        &mut b,
+        "document.querySelector('[role=treeitem]').textContent='Different account'",
+    );
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn unkeyed_rule_destinations_remain_bound_to_the_original_account_and_nodes() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        r#"{
+        const tree=document.querySelector('[role=tree]');
+        tree.insertAdjacentHTML('afterbegin','<div role="treeitem" aria-expanded="true" aria-level="1">Private account</div>');
+        for(const row of folders) {
+            row.setAttribute('aria-level',Number(row.getAttribute('aria-level')||1)+1);
+            row.removeAttribute('data-folderid');
+        }
+    }"#,
+    );
+    let p = list(&mut b, 0);
+    assert_eq!(p["structure"]["node_bound"], 4);
+    assert_eq!(p["folders"][3]["path"], json!(["Project South", "Alerts"]));
+    let req = folder(&p["folders"][3]["folder_id"]);
+    let (_, status) = b.folder_operation(&req, || Ok(())).unwrap();
+    assert_eq!(status.view.unwrap().folder, Folder::Custom);
+    assert_eq!(
+        b.headers("list", 1, None).unwrap()["headers"][0]["subject"],
+        "Southern pipeline"
+    );
+    let req = folder(&list(&mut b, 0)["folders"][1]["folder_id"]);
+    consistency::app(&mut b, "folders[4].replaceWith(folders[4].cloneNode(true))");
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    let req = folder(&list(&mut b, 0)["folders"][3]["folder_id"]);
+    consistency::app(
+        &mut b,
+        "document.querySelector('[role=treeitem]').setAttribute('aria-expanded','false')",
+    );
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    assert_eq!(list(&mut b, 0)["rendered_folders"], 0);
+}

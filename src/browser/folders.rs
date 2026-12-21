@@ -44,6 +44,21 @@ struct Page {
     collapsed: u16,
     unavailable: u16,
     rejected: Rejections,
+    structure: TreeStructure,
+}
+
+// Only bounded counts and a fixed destination can cross this boundary.
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct TreeStructure {
+    visible: u16,
+    keyed: u16,
+    groups: u16,
+    node_bound: u16,
+    selected: u16,
+    recognized_selected: u16,
+    route: Folder,
+    inbox_tabs: u8,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -92,7 +107,7 @@ impl Browser {
         let next = (end < usize::from(page.total)).then_some(end);
         Ok(
             json!({"folders":page.entries,"rendered_folders":page.total,"collapsed":page.collapsed,
-            "unavailable":page.unavailable,"unavailable_by_reason":page.rejected,
+            "unavailable":page.unavailable,"unavailable_by_reason":page.rejected,"structure":page.structure,
             "next_offset":next,"scope":"rendered_tree_only",
             "filtered":filtered,"untrusted_content":true}),
         )

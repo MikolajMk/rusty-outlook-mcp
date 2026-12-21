@@ -128,6 +128,8 @@ pub(crate) struct Header {
     sender: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     recipient: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
     subject: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     heading: Option<String>,
@@ -155,6 +157,7 @@ impl Header {
         for (field, cap) in [
             (&mut self.sender, 200),
             (&mut self.recipient, 200),
+            (&mut self.display_name, 200),
             (&mut self.subject, 250),
             (&mut self.heading, 200),
             (&mut self.date, 100),
@@ -193,6 +196,7 @@ impl MessageChoices {
         for (index, header) in self.choices.iter_mut().enumerate() {
             if header.id.as_ref() != Some(&format!("{batch}-{index}"))
                 || header.recipient.is_some()
+                || header.display_name.is_some()
                 || (!self.snapshot_bound
                     && (header.heading.is_some()
                         || (header.sender.is_none() && header.subject.is_none())))
@@ -355,6 +359,25 @@ pub enum PaneIssue {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum SnapshotChange {
+    Expired,
+    Loading,
+    Route,
+    View,
+    Row,
+    Selection,
+    Pane,
+    PaneAttribute,
+    PaneStructure,
+    HeaderText,
+    BodyAttribute,
+    BodyContent,
+    Membership,
+    ReplyHeader,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Failure {
     Closed,
     BrowserUnavailable,
@@ -372,6 +395,7 @@ pub enum Failure {
     OutsideMail,
     MailNotReady,
     StaleId,
+    SnapshotChanged(SnapshotChange),
     StaleFolder,
     SearchUnavailable,
     SearchUnconfirmed,
@@ -404,6 +428,9 @@ impl Failure {
             }
             Self::StaleFolder => "List folders again and check the exact path before navigating.",
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
+            Self::SnapshotChanged(_) => {
+                "The conversation selection expired. No text was released. Do not retry automatically."
+            }
             Self::SearchUnconfirmed => {
                 "Search not verified. Check outlook_status before listing headers. The shared view may have changed."
             }
@@ -841,10 +868,15 @@ impl Browser {
             }
             for mut header in page.headers {
                 header.filter()?;
-                if [&header.sender, &header.recipient, &header.subject]
-                    .into_iter()
-                    .flatten()
-                    .any(|value| normalize(value, false).to_lowercase().contains(&needle))
+                if [
+                    &header.sender,
+                    &header.recipient,
+                    &header.display_name,
+                    &header.subject,
+                ]
+                .into_iter()
+                .flatten()
+                .any(|value| normalize(value, false).to_lowercase().contains(&needle))
                 {
                     matches.push(offset);
                 }
@@ -881,7 +913,11 @@ impl Browser {
         }
         let mut redacted = false;
         for header in &mut page.headers {
-            if header.recipient.is_some() && page.view.folder != Folder::Sent {
+            if ((header.recipient.is_some() || header.display_name.is_some())
+                && page.view.folder != Folder::Sent)
+                || (header.display_name.is_some()
+                    && (header.sender.is_some() || header.recipient.is_some()))
+            {
                 return Err(Failure::InvalidResponse);
             }
             redacted |= header.filter()?;

@@ -656,8 +656,9 @@ fn unkeyed_ids_expire_on_transient_edits_movement_and_snapshot_replacement() {
                 "{{const root=pane.firstChild,target=root.children[1],body=target.lastChild;{change};}}"
             ),
         );
-        assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId), "{change}");
-        assert_eq!(b.data(read(&choices, 0)), Err(Failure::StaleId), "{change}");
+        let failure = b.data(read(&choices, 1)).unwrap_err();
+        assert!(matches!(failure, Failure::SnapshotChanged(_)), "{change}");
+        assert_eq!(b.data(read(&choices, 0)), Err(failure), "{change}");
     }
     let req = unkeyed_folder(&mut b, "");
     let choices = b.data(req).unwrap();
@@ -735,7 +736,10 @@ fn changing_the_rendered_headers_outside_the_pane_invalidates_snapshot_choices()
             !pane.firstChild.children[1].getClientRects().length) throw Error('fixture visibility');
         "#,
     );
-    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+    assert_eq!(
+        b.data(read(&choices, 1)),
+        Err(Failure::SnapshotChanged(SnapshotChange::Membership))
+    );
 }
 
 #[test]
@@ -754,7 +758,10 @@ fn unkeyed_choices_reject_a_nested_document_and_expire_even_without_dom_changes(
     let req = unkeyed_folder(&mut b, "");
     let choices = b.data(req).unwrap();
     b.evaluate("function(){for (const h of globalThis.outlookHandles.values()) h.created -= 121000;return true;}",Value::Null).unwrap();
-    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+    assert_eq!(
+        b.data(read(&choices, 1)),
+        Err(Failure::SnapshotChanged(SnapshotChange::Expired))
+    );
 }
 
 #[test]
@@ -1013,4 +1020,87 @@ fn only_a_pure_message_wrapper_can_share_a_body_boundary() {
     app(&mut b, "pane.firstChild.prepend('Different message')");
     let req = first(&mut b);
     assert_eq!(conflict(b.data(req)).cause, ConflictCause::NestedBodies);
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_verified_conversation_survives_header_actions_and_one_unique_row_remount() {
+    let mut b = thread();
+    app(
+        &mut b,
+        "folders[0].dataset.folderid='stable';folders[0].innerHTML='<span>Inbox</span><span>38</span>'",
+    );
+    let req = unkeyed_folder(&mut b, "");
+    let page = b.reviewed_data(req, |_| Ok(())).unwrap();
+    let id = read(&page, 1);
+    app(
+        &mut b,
+        r#"{
+        const article=pane.firstChild.children[1], header=article.firstChild;
+        folders[0].lastChild.textContent='37';
+        article.classList.add('focus');
+        header.setAttribute('aria-description','New tooltip');
+        header.insertAdjacentHTML('beforeend','<button title="Reply"><span>Action</span></button>');
+        row.replaceWith(row.cloneNode(true));
+    }"#,
+    );
+    let result = b.reviewed_data(id, |_| Ok(())).unwrap();
+    assert_eq!(result["message"]["text"], "Revised draft");
+    assert_eq!(result["message"]["opened"], false);
+    assert!(!result.to_string().contains("tooltip"));
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn remounting_cannot_change_a_selected_result_or_swap_a_reply() {
+    for change in [
+        "const copy=row.cloneNode(true);row.replaceWith(copy);list.append(copy.cloneNode(true))",
+        "const copy=row.cloneNode(true);copy.dataset.convid='changed';row.replaceWith(copy)",
+        "const copy=row.cloneNode(true);copy.setAttribute('aria-selected','false');row.replaceWith(copy)",
+        "const copy=row.cloneNode(true);copy.firstChild.textContent='Other';row.replaceWith(copy)",
+        "const body=pane.firstChild.children[1].lastChild;body.className='other';body.className=''",
+        "const header=pane.firstChild.children[1].firstChild;header.insertAdjacentHTML('beforeend','<button><time datetime=\"2020-12-01\">Other</time></button>')",
+    ] {
+        let mut b = thread();
+        let req = unkeyed_folder(&mut b, "");
+        let page = b.data(req).unwrap();
+        app(&mut b, &format!("{{{change};}}"));
+        let err = b.reviewed_data(read(&page, 1), |_| Ok(())).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Failure::SnapshotChanged(
+                    SnapshotChange::Row
+                        | SnapshotChange::BodyAttribute
+                        | SnapshotChange::PaneStructure
+                )
+            ),
+            "{change} {err:?}"
+        );
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn wait_for_late_hydration_before_issuing_single_use_choices() {
+    let mut b = thread();
+    let req = unkeyed_folder(
+        &mut b,
+        r#"setTimeout(()=>{
+        const article=root.children[1];
+        article.lastChild.firstChild.data='Hydrated answer';
+        article.querySelector('time').textContent='11:24';
+    },170)"#,
+    );
+    let p = b.data(req).unwrap();
+    let actual = p["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v["date"] == "11:24")
+        .unwrap();
+    assert_eq!(
+        b.data(read(&p, actual)).unwrap()["message"]["text"],
+        "Hydrated answer"
+    );
 }

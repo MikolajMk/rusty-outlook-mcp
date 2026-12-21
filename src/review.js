@@ -18,6 +18,7 @@ function render(payload) {
     const card = node(get('preview'), 'article');
     const fields = [['From',h.sender]];
     if (h.recipient) fields.push(['To',h.recipient]);
+    if (h.display_name) fields.push(['Display name', h.display_name]);
     fields.push(['Subject',h.subject],['Date',[h.date,h.date_time].filter(Boolean).join(' · ') || null]);
     for (const [label, value] of fields) {
       node(card, 'b', label);
