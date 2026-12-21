@@ -3,6 +3,7 @@
 use crate::pipe::{Chrome, Window};
 use crate::policy::{Access, Destination, Mode, Request, valid_id};
 use crate::privacy::{clean, normalize};
+mod browse;
 mod folders;
 mod review;
 pub(crate) use review::Review;
@@ -123,7 +124,7 @@ struct FilterPage {
     total: usize,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Header {
     id: Option<String>,
@@ -140,7 +141,45 @@ pub(crate) struct Header {
     #[serde(skip_deserializing)]
     truncated: bool,
 }
+impl Headers {
+    fn validate(&mut self, batch: &str, limit: u8) -> Result<Vec<bool>> {
+        if self.matched_rows > self.rendered_rows
+            || self.headers.len() != self.matched_rows.min(u32::from(limit)) as usize
+            || self.more_rendered != (self.matched_rows > u32::from(limit))
+            || self.headers.iter().enumerate().any(|(i, h)| {
+                h.id.as_ref()
+                    .is_some_and(|id| !valid_id(id) || id != &format!("{batch}-{i}"))
+            })
+        {
+            return Err(Failure::InvalidResponse);
+        }
+        let mut redacted = Vec::new();
+        for header in &mut self.headers {
+            if ((header.recipient.is_some() || header.display_name.is_some())
+                && self.view.folder != Folder::Sent)
+                || (header.display_name.is_some()
+                    && (header.sender.is_some() || header.recipient.is_some()))
+            {
+                return Err(Failure::InvalidResponse);
+            }
+            redacted.push(header.filter()?);
+        }
+        Ok(redacted)
+    }
+}
 impl Header {
+    fn matches(&self, needle: &str) -> bool {
+        [
+            &self.sender,
+            &self.recipient,
+            &self.display_name,
+            &self.subject,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| normalize(value, false).to_lowercase().contains(needle))
+    }
+
     fn filter(&mut self) -> Result<bool> {
         static DATE_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
@@ -413,6 +452,9 @@ pub enum Failure {
     StaleId,
     SnapshotChanged(SnapshotChange),
     StaleFolder,
+    StaleCursor,
+    StaleReference,
+    ExpansionUnconfirmed,
     SearchUnavailable,
     SearchUnconfirmed,
     NavigationUnconfirmed,
@@ -442,6 +484,15 @@ impl Failure {
             }
             Self::OutsideOutlook | Self::OutsideMail => {
                 "Check outlook_status and the Outlook MCP menu. Only the owner can complete sign-in."
+            }
+            Self::StaleCursor => {
+                "The page changed, expired or could not be joined safely. Check the view and start a new browse."
+            }
+            Self::StaleReference => {
+                "Return to the original view and verify the row is rendered. A changed or expired reference cannot be used."
+            }
+            Self::ExpansionUnconfirmed => {
+                "Could not safely expand that branch. Check the current folder list before navigating."
             }
             Self::StaleFolder => "List folders again and check the exact path before navigating.",
             Self::StaleId => "List the current view again and use an ID from that snapshot.",
@@ -477,6 +528,7 @@ pub struct Browser {
     world: Uuid,
     mail_ready: bool,
     demo: bool,
+    index: browse::Index,
 }
 impl Browser {
     fn blank(headless: bool, offline: bool) -> io::Result<Self> {
@@ -495,6 +547,7 @@ impl Browser {
             world: Uuid::new_v4(),
             mail_ready: false,
             demo: false,
+            index: browse::Index::default(),
         })
     }
 
@@ -885,16 +938,7 @@ impl Browser {
             }
             for mut header in page.headers {
                 header.filter()?;
-                if [
-                    &header.sender,
-                    &header.recipient,
-                    &header.display_name,
-                    &header.subject,
-                ]
-                .into_iter()
-                .flatten()
-                .any(|value| normalize(value, false).to_lowercase().contains(&needle))
-                {
+                if header.matches(&needle) {
                     matches.push(offset);
                 }
                 offset += 1;
@@ -918,27 +962,7 @@ impl Browser {
         let raw = self.evaluate(INSPECT, request)?;
         let mut page: Headers =
             serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-        if page.matched_rows > page.rendered_rows
-            || page.headers.len() != page.matched_rows.min(u32::from(limit)) as usize
-            || page.more_rendered != (page.matched_rows > u32::from(limit))
-            || page.headers.iter().enumerate().any(|(i, h)| {
-                h.id.as_ref()
-                    .is_some_and(|id| !valid_id(id) || id != &format!("{batch}-{i}"))
-            })
-        {
-            return Err(Failure::InvalidResponse);
-        }
-        let mut redacted = false;
-        for header in &mut page.headers {
-            if ((header.recipient.is_some() || header.display_name.is_some())
-                && page.view.folder != Folder::Sent)
-                || (header.display_name.is_some()
-                    && (header.sender.is_some() || header.recipient.is_some()))
-            {
-                return Err(Failure::InvalidResponse);
-            }
-            redacted |= header.filter()?;
-        }
+        let redacted = page.validate(&batch, limit)?.contains(&true);
         Ok(
             json!({"headers":page.headers,"more_rendered":page.more_rendered,
             "view":page.view, "rendered_rows":page.rendered_rows, "matched_rows":page.matched_rows,

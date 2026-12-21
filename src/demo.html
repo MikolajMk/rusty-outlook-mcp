@@ -32,12 +32,28 @@ const messages = [
 ];
 const list = document.querySelector('[role=listbox]');
 const pane = document.querySelector('main');
+// Exercise the exact structured search format produced by the Rust parser.
+// The fixture uses fixed calendar dates, independent of the test machine.
+function demoMatch(index,sender,subject,text,query) {
+  const pattern = /(?:(from|subject):"([^"]+)"|received:(\d{2}\/\d{2}\/\d{4})(?:\.\.(\d{2}\/\d{2}\/\d{4}))?)(?: AND |$)/gy;
+  const day = ['20260102','20260102','20260101','20251229','20260102','20260102','20260102'][index];
+  const iso = d => d.slice(6)+d.slice(0,2)+d.slice(3,5);
+  let matches = true;
+  while (pattern.lastIndex < query.length) {
+    const term = pattern.exec(query);
+    if (!term) return [sender,subject,text].some(value => value.toLowerCase().includes(query.toLowerCase()));
+    const [,field,value,start,end] = term;
+    matches &&= field ? (field === 'from' ? sender : subject).toLowerCase().includes(value.toLowerCase())
+      : day >= iso(start) && day <= iso(end || start);
+  }
+  return matches;
+}
 function render(query, retained = new Map(), subset = null) {
   list.replaceChildren();
   pane.replaceChildren();
   for (const [index, [sender,subject,date,text]] of messages.entries()) {
     if (subset ? !subset.includes(index) : !query && index >= 4) continue;
-    if (![sender,subject,text].some(value => value.toLowerCase().includes(query.toLowerCase()))) continue;
+    if (!demoMatch(index,sender,subject,text,query)) continue;
     const old = retained.get('private-demo-key-' + index);
     if (old) {
       old.setAttribute('aria-selected', 'false');

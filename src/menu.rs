@@ -444,10 +444,13 @@ impl Controller {
     }
     pub fn history(&self, request: &Request, result: &Result<Value, Failure>) {
         let op = match request {
-            Request::List { .. } => "list",
+            Request::List { .. }
+            | Request::Browse { .. }
+            | Request::Cached { .. }
+            | Request::Resolve { .. } => "list",
             Request::Search { .. } => "search",
             Request::Navigate { .. } | Request::Folder { .. } => "navigate",
-            Request::Folders { .. } => "folders",
+            Request::Folders { .. } | Request::Expand { .. } => "folders",
             Request::Read { .. } => "read",
             _ => return,
         };

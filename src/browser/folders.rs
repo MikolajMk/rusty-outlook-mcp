@@ -7,6 +7,8 @@ use crate::policy::FOLDER_PAGE;
 #[serde(deny_unknown_fields)]
 struct Entry {
     folder_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expand_id: Option<String>,
     path: Vec<String>,
     selected: bool,
     collapsed: bool,
@@ -31,6 +33,7 @@ impl Entry {
         // part of the name. A masked path is informational only.
         if filtered || self.path.iter().any(|name| name.trim().is_empty()) {
             self.folder_id = None;
+            self.expand_id = None;
         }
         Ok(filtered)
     }
@@ -72,11 +75,16 @@ struct Rejections {
 }
 
 impl Browser {
-    fn verify_folder(&mut self, id: &str) -> Result<()> {
+    fn verify_folder(&mut self, id: &str, expand: bool) -> Result<()> {
         let raw = self.evaluate(INSPECT, json!({"action":"folder_info","id":id}))?;
         let mut entry: Entry = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
         entry.filter()?;
-        if entry.folder_id.as_deref() != Some(id) {
+        let handle = if expand {
+            entry.expand_id
+        } else {
+            entry.folder_id
+        };
+        if handle.as_deref() != Some(id) {
             return Err(Failure::StaleFolder);
         }
         Ok(())
@@ -94,10 +102,11 @@ impl Browser {
         }
         let mut filtered = false;
         for (index, entry) in page.entries.iter_mut().enumerate() {
-            if entry
-                .folder_id
-                .as_ref()
-                .is_some_and(|id| id != &format!("{batch}-f{index}"))
+            if [&entry.folder_id, &entry.expand_id]
+                .into_iter()
+                .flatten()
+                .any(|id| id != &format!("{batch}-f{index}"))
+                || entry.expand_id.is_some() && !entry.collapsed
             {
                 return Err(Failure::InvalidResponse);
             }
@@ -121,7 +130,15 @@ impl Browser {
         self.with_rendering(|b| {
             active()?;
             match request {
-                Request::Folders { offset } => {
+                Request::Folders { offset } | Request::Expand { offset, .. } => {
+                    if let Request::Expand { id, .. } = request {
+                        b.verify_folder(id, true)?;
+                        active()?;
+                        if b.evaluate(INSPECT, json!({"action":"expand_folder","id":id}))? != true {
+                            return Err(Failure::ExpansionUnconfirmed);
+                        }
+                        active()?;
+                    }
                     let page = b.folder_page(*offset)?;
                     let status = b.status()?;
                     if status.state != State::MailList {
@@ -132,7 +149,7 @@ impl Browser {
                 Request::Folder { id } => {
                     // Check the filtered path, then check the
                     // same node, path and private key again at click time.
-                    b.verify_folder(id)?;
+                    b.verify_folder(id, false)?;
                     active()?;
                     let raw = b.evaluate(INSPECT, json!({"action":"open_folder", "id":id}))?;
                     let status: Status =

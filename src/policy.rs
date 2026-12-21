@@ -1,4 +1,5 @@
 //! Effective access is bounded by the launch mode. A tool cannot grant itself access.
+mod search;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -27,7 +28,13 @@ impl Mode {
             && !(self == Self::Headers && matches!(request, Request::Search { .. }))
             && (!matches!(
                 request,
-                Request::Navigate { .. } | Request::Folders { .. } | Request::Folder { .. }
+                Request::Navigate { .. }
+                    | Request::Folders { .. }
+                    | Request::Folder { .. }
+                    | Request::Expand { .. }
+                    | Request::Browse { .. }
+                    | Request::Cached { .. }
+                    | Request::Resolve { .. }
             ) || self.can_navigate())
     }
 
@@ -71,15 +78,47 @@ struct NavigateArgs {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Request {
-    Navigate { target: Destination },
-    Folders { offset: u16 },
-    Folder { id: String },
+    Navigate {
+        target: Destination,
+    },
+    Folders {
+        offset: u16,
+    },
+    Folder {
+        id: String,
+    },
+    Expand {
+        id: String,
+        offset: u16,
+    },
+    Browse {
+        pages: u8,
+        limit: u8,
+        cursor: Option<String>,
+    },
+    Cached {
+        query: Option<String>,
+        offset: u16,
+        limit: u8,
+    },
+    Resolve {
+        reference: String,
+    },
     Open,
     Status,
     Close,
-    List { limit: u8, query: Option<String> },
-    Search { limit: u8, query: String },
-    Read { id: String, max_chars: u16 },
+    List {
+        limit: u8,
+        query: Option<String>,
+    },
+    Search {
+        limit: u8,
+        query: String,
+    },
+    Read {
+        id: String,
+        max_chars: u16,
+    },
 }
 
 #[derive(Deserialize)]
@@ -141,27 +180,90 @@ impl Request {
             Self::Read { .. }
             | Self::Navigate { .. }
             | Self::Folder { .. }
+            | Self::Expand { .. }
+            | Self::Browse { .. }
+            | Self::Cached { .. }
+            | Self::Resolve { .. }
             | Self::Folders { .. } => Access::Read,
             _ => Access::Status,
         }
     }
 
     pub fn parse(name: &str, args: Value) -> Option<Self> {
-        let empty = args.as_object()?.is_empty();
+        let fields = args.as_object()?;
+        if fields.values().any(Value::is_null) {
+            return None;
+        }
+        let empty = fields.is_empty();
+        let offset = || u16::try_from(fields.get("offset").map_or(Some(0), Value::as_u64)?).ok();
+        let limit = || {
+            let n = fields.get("limit").map_or(Some(10), Value::as_u64)?;
+            (1..=10).contains(&n).then_some(n as u8)
+        };
         match name {
             "outlook_open" if empty => Some(Self::Open),
             "outlook_close" if empty => Some(Self::Close),
             "outlook_status" if empty => Some(Self::Status),
             "outlook_list_folders" => {
-                let offset = if empty {
-                    0
-                } else {
-                    if args.as_object()?.len() != 1 {
-                        return None;
-                    }
-                    u16::try_from(args.get("offset")?.as_u64()?).ok()?
-                };
+                let offset = offset()?;
+                if fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "offset" | "expand_id"))
+                {
+                    return None;
+                }
+                if let Some(value) = fields.get("expand_id") {
+                    let id = value.as_str()?;
+                    return valid_folder_id(id).then(|| Self::Expand {
+                        id: id.to_owned(),
+                        offset,
+                    });
+                }
                 Some(Self::Folders { offset })
+            }
+            "outlook_browse" => {
+                if fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "limit" | "cursor" | "pages"))
+                {
+                    return None;
+                }
+                let cursor = match fields.get("cursor") {
+                    Some(value) => Some(value.as_str().filter(|s| valid_token(s))?.to_owned()),
+                    None => None,
+                };
+                let pages = fields.get("pages").map_or(Some(1), Value::as_u64)?;
+                if !(1..=5).contains(&pages) {
+                    return None;
+                }
+                Some(Self::Browse {
+                    pages: pages as u8,
+                    limit: limit()?,
+                    cursor,
+                })
+            }
+            "outlook_cached_headers" => {
+                if fields
+                    .keys()
+                    .any(|k| !matches!(k.as_str(), "limit" | "offset" | "query"))
+                {
+                    return None;
+                }
+                let query = match fields.get("query") {
+                    Some(value) => Some(value.as_str().filter(|s| safe_query(s))?.to_owned()),
+                    None => None,
+                };
+                Some(Self::Cached {
+                    limit: limit()?,
+                    offset: offset()?,
+                    query,
+                })
+            }
+            "outlook_resolve" => {
+                let reference = fields.get("reference")?.as_str()?;
+                (fields.len() == 1 && valid_token(reference)).then(|| Self::Resolve {
+                    reference: reference.to_owned(),
+                })
             }
             "outlook_navigate" if args.get("target")?.as_str()? == "folder" => {
                 let id = args.get("folder_id")?.as_str()?;
@@ -172,22 +274,13 @@ impl Request {
                 let NavigateArgs { target } = serde_json::from_value(args).ok()?;
                 Some(Self::Navigate { target })
             }
-            "outlook_list_visible" | "outlook_search" => {
-                if args.get("query").is_some_and(Value::is_null) {
-                    return None;
-                }
+            "outlook_search" => search::parse(args),
+            "outlook_list_visible" => {
                 let ListArgs { limit, query } = serde_json::from_value(args).ok()?;
                 if !(1..=10).contains(&limit) || query.as_deref().is_some_and(|q| !safe_query(q)) {
                     return None;
                 }
-                if name == "outlook_search" {
-                    Some(Self::Search {
-                        limit,
-                        query: query?,
-                    })
-                } else {
-                    Some(Self::List { limit, query })
-                }
+                Some(Self::List { limit, query })
             }
             "outlook_read" => {
                 let ReadArgs { id, max_chars } = serde_json::from_value(args).ok()?;
@@ -341,5 +434,59 @@ mod tests {
             assert!(Request::parse("outlook_read", json!({"id":id,"max_chars":len})).is_none());
         }
         assert!(!valid_id("private-demo-key-1"));
+    }
+}
+
+#[test]
+fn paging_and_references_are_strict_and_require_a_menu_or_demo() {
+    use serde_json::json;
+    let token = "b".repeat(32);
+    for (name, args) in [
+        (
+            "outlook_browse",
+            json!({"limit":10,"pages":5,"cursor":token}),
+        ),
+        (
+            "outlook_cached_headers",
+            json!({"limit":1,"query":"a","offset":20}),
+        ),
+        ("outlook_resolve", json!({"reference":token})),
+        (
+            "outlook_list_folders",
+            json!({"expand_id":format!("{token}-f0")}),
+        ),
+    ] {
+        for mode in [
+            Mode::Demo,
+            Mode::Menu,
+            Mode::Http,
+            Mode::Ask,
+            Mode::Headers,
+            Mode::Status,
+        ] {
+            assert_eq!(
+                mode.parse_call(name, args.clone()).is_some(),
+                mode.can_navigate()
+            );
+        }
+    }
+    for (name, bad) in [
+        ("outlook_browse", json!({"cursor":"abc"})),
+        ("outlook_browse", json!({"cursor":null})),
+        ("outlook_browse", json!({"pages":0})),
+        ("outlook_browse", json!({"pages":6})),
+        ("outlook_browse", json!({"limit":256})),
+        ("outlook_browse", json!({"offset":10})),
+        ("outlook_cached_headers", json!({"offset":-1})),
+        ("outlook_cached_headers", json!({"limit":1.5})),
+        ("outlook_cached_headers", json!({"query":"a\nb"})),
+        ("outlook_cached_headers", json!({"cursor":token})),
+        ("outlook_resolve", json!({"reference":token,"open":true})),
+        ("outlook_resolve", json!({"reference":format!("{token}-0")})),
+        ("outlook_read", json!({"id":token})),
+        ("outlook_list_folders", json!({"expand_id":token})),
+        ("outlook_search", json!({"query":"abc","from":null})),
+    ] {
+        assert!(Mode::Http.parse_call(name, bad).is_none());
     }
 }

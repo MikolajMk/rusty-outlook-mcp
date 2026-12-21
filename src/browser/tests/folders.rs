@@ -516,3 +516,123 @@ fn a_verified_folder_with_no_rows_is_not_proof_of_an_empty_list() {
     );
     assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
 }
+
+const CLOSED_BRANCH: &str = r#"{
+    const parent=folders[3];
+    parent.setAttribute('aria-expanded','false');
+    folders[4].hidden=true;
+    const button=document.createElement('button');
+    button.setAttribute('aria-label','Expand folder');
+    button.textContent='›';
+    parent.prepend(button);
+    window.expansions=0;
+    button.onclick=e=>{
+        e.stopPropagation();
+        expansions++;
+        parent.setAttribute('aria-expanded','true');
+        parent.setAttribute('aria-busy','true');
+        setTimeout(()=>{
+            folders[4].hidden=false;
+            parent.removeAttribute('aria-busy');
+        },100);
+    };
+}"#;
+
+#[test]
+#[ignore = "offline Chrome"]
+fn expands_a_single_verified_branch_without_navigating_and_refreshes_folder_ids() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(&mut b, CLOSED_BRANCH);
+    let initial = list(&mut b, 0);
+    assert_eq!(initial["rendered_folders"], 3);
+    let parent = &initial["folders"][0];
+    assert_eq!(parent["path"], json!(["Project North"]));
+    let req = Request::Expand {
+        id: parent["expand_id"].as_str().unwrap().into(),
+        offset: 0,
+    };
+    let (page, status) = b.folder_operation(&req, || Ok(())).unwrap();
+    assert_eq!(status.view.unwrap().folder, Folder::Inbox);
+    assert_eq!(page["rendered_folders"], 4);
+    assert_eq!(
+        page["folders"][1]["path"],
+        json!(["Project North", "Alerts"])
+    );
+    assert_eq!(
+        page["folders"][3]["path"],
+        json!(["Project South", "Alerts"])
+    );
+    assert_eq!(
+        b.folder_operation(&req, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    let req = folder(&page["folders"][1]["folder_id"]);
+    b.folder_operation(&req, || Ok(())).unwrap();
+    assert_eq!(
+        b.headers("list", 1, None).unwrap()["headers"][0]["subject"],
+        "Northern pipeline"
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn expansion_rejects_replaced_conflicting_disabled_and_masked_controls() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(&mut b, CLOSED_BRANCH);
+    let initial = list(&mut b, 0);
+    let id = initial["folders"][0]["expand_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    consistency::app(
+        &mut b,
+        "{const btn=folders[3].firstChild;btn.replaceWith(btn.cloneNode(true))}",
+    );
+    assert_eq!(
+        b.folder_operation(&Request::Expand { id, offset: 0 }, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    for action in [
+        "p.append(btn.cloneNode(true))",
+        "p.lastChild.remove();btn.disabled=true",
+        "btn.disabled=false;btn.setAttribute('aria-label','Delete folder')",
+        "btn.setAttribute('aria-label','Rozwiń');p.append(' Code 123456')",
+    ] {
+        consistency::app(
+            &mut b,
+            &format!("{{const p=folders[3],btn=p.firstChild;{action}}}"),
+        );
+        let page = list(&mut b, 0);
+        assert!(page["folders"][0].get("expand_id").is_none(), "{action}");
+        assert!(!page.to_string().contains("123456"));
+    }
+    consistency::app(&mut b, "if(expansions)throw Error('unexpected click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn inbox_can_expose_an_expand_only_handle_and_a_view_change_is_never_success() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        r#"{
+       const p=folders[0];
+       p.setAttribute('aria-expanded','false');
+       p.insertAdjacentHTML('afterbegin','<button aria-label="Expand">›</button>');
+       p.firstChild.onclick=e=>{e.stopPropagation();p.setAttribute('aria-expanded','true');go(folders[1]);};
+    }"#,
+    );
+    let page = list(&mut b, 0);
+    let first = &page["folders"][0];
+    assert_eq!(first["path"], json!(["Inbox"]));
+    assert!(first["folder_id"].is_null());
+    let id = first["expand_id"].as_str().unwrap().to_string();
+    assert_eq!(
+        b.folder_operation(&Request::Folder { id: id.clone() }, || Ok(())),
+        Err(Failure::StaleFolder)
+    );
+    assert_eq!(
+        b.folder_operation(&Request::Expand { id, offset: 0 }, || Ok(())),
+        Err(Failure::ExpansionUnconfirmed)
+    );
+}

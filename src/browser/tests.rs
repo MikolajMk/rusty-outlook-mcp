@@ -1,4 +1,5 @@
 use super::*;
+mod browsing;
 mod consistency;
 mod conversations;
 mod folders;

@@ -86,7 +86,7 @@ impl Client {
         let req = self.request(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         assert_eq!(self.send(req).await.0, 202);
         let tools = self.rpc("tools/list", json!({})).await;
-        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 11);
     }
 }
 async fn start(queue: Queue) -> (Client, tokio::task::JoinHandle<io::Result<()>>) {
@@ -284,6 +284,13 @@ async fn neither_client_parameters_nor_old_chat_replies_can_upgrade_headers() {
             ("outlook_read", json!({"id":id})),
             ("outlook_navigate", json!({"target":"inbox"})),
             ("outlook_list_folders", json!({})),
+            (
+                "outlook_list_folders",
+                json!({"expand_id":format!("{}-f0","a".repeat(32))}),
+            ),
+            ("outlook_browse", json!({})),
+            ("outlook_cached_headers", json!({})),
+            ("outlook_resolve", json!({"reference":"a".repeat(32)})),
         ] {
             assert_eq!(client.tool(name, args).await["code"], "access_denied");
         }
@@ -423,4 +430,54 @@ async fn idle_loopback_connections_release_their_slot_before_the_header_deadline
         "closed"
     );
     server.abort();
+}
+
+#[tokio::test]
+#[ignore = "offline Chrome"]
+async fn shared_browse_index_and_cursor_expire_even_after_a_fast_downgrade_and_regrant() {
+    timeout(Duration::from_secs(30), async {
+        let home = tempfile::tempdir().unwrap();
+        let profile = crate::profile::Profile::acquire(home.path()).unwrap();
+        let (_worker, queue, menu) = Worker::offline_shared(profile);
+        let (a, server) = start(queue).await;
+        let b = Client {
+            port: a.port,
+            id: 2,
+        };
+        tokio::join!(a.init(), b.init());
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        let first = a.tool("outlook_browse", json!({"limit":1})).await;
+        let key = &first["headers"][0]["reference"];
+        let cache = b
+            .tool("outlook_cached_headers", json!({"query":"Ada"}))
+            .await;
+        assert_eq!(cache["matched_rows"], 1);
+        assert!(key.is_string());
+        assert_eq!(cache["headers"][0]["reference"], *key);
+        let next = b
+            .tool(
+                "outlook_browse",
+                json!({"limit":1,"cursor":first["next_cursor"]}),
+            )
+            .await;
+        assert_eq!(next["headers"][0]["subject"], "Weekly update");
+        assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert!(menu.test_command("select", Some(Policy::Full)));
+        assert_eq!(
+            a.tool("outlook_cached_headers", json!({})).await["matched_rows"],
+            0
+        );
+        assert_eq!(
+            b.tool("outlook_browse", json!({"cursor":next["next_cursor"]}))
+                .await["code"],
+            "stale_cursor"
+        );
+        assert_eq!(
+            a.tool("outlook_resolve", json!({"reference":key})).await["code"],
+            "stale_reference"
+        );
+        server.abort();
+    })
+    .await
+    .unwrap()
 }

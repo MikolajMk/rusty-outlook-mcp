@@ -142,6 +142,7 @@ impl Session {
         let Some(b) = self.browser.as_mut() else {
             return;
         };
+        b.maintain_index(self.menu.as_ref().map(Controller::revision));
         let pending = self.access.is_none();
         // Standalone stdio still uses a finite grant. The menu controls its own lifetime.
         if b.exited()
@@ -255,9 +256,17 @@ impl Session {
             browser
                 .change_view(target, active)
                 .map(|status| (json!(status), status))
-        } else if matches!(req, Request::Folder { .. } | Request::Folders { .. }) {
+        } else if matches!(
+            req,
+            Request::Folder { .. } | Request::Folders { .. } | Request::Expand { .. }
+        ) {
             active()?;
             browser.folder_operation(&req, active)
+        } else if matches!(
+            req,
+            Request::Browse { .. } | Request::Resolve { .. } | Request::Cached { .. }
+        ) {
+            browser.browse_operation(&req, active)
         } else {
             browser.reviewed_with_status(req, |decision| {
                 active()?;

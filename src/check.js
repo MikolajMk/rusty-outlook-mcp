@@ -74,7 +74,7 @@ async function inspect(request, demo) {
     const root = listRoot();
     // A folder branch can keep loading after the mail list is ready.
     // Its busy indicator still blocks operations on that tree.
-    const treeOperation = ['folders','folder_info','open_folder'].includes(action);
+    const treeOperation = ['folders','folder_info','open_folder','expand_folder'].includes(action);
     return !root || !!root.closest?.('[aria-busy=true]') ||
       [...root.querySelectorAll('[aria-busy=true]')].some(el =>
         shell(el) && (treeOperation || !el.closest('[role=tree]')));
@@ -247,6 +247,16 @@ async function inspect(request, demo) {
   };
   if (action !== 'filter' && action !== 'list') delete globalThis.outlookFilter;
   if (action === 'status') return observe();
+  const dropCursor = () => {
+    clearTimeout(globalThis.outlookBrowse?.timer);
+    delete globalThis.outlookBrowse;
+  };
+  const dropPositions = () => {
+    clearTimeout(globalThis.outlookPositions?.timer);
+    delete globalThis.outlookPositions;
+  };
+  if (!['browse','folders','folder_info'].includes(action)) dropCursor();
+  if (['navigate','open_folder'].includes(action)) dropPositions();
   if (observe().state !== 'mail_list' && action !== 'navigate') return fail('mail_not_ready');
 
   const handles = globalThis.outlookHandles ??= new Map();
@@ -423,10 +433,10 @@ async function inspect(request, demo) {
       date: plain(date, 612), date_time: timestamp(date)
     };
   };
-  const snapshot = (items, rendered_rows = items.length) => {
+  const snapshot = (items, rendered_rows = items.length, sort = true) => {
     clearHandles();
     const dated = items.map(row => ({row, time:timestamp(dateField(row))}));
-    const sorted = dated.length > 0 && dated.every(({time}) =>
+    const sorted = sort && dated.length > 0 && dated.every(({time}) =>
       time && time.endsWith('Z') === dated[0].time.endsWith('Z'));
     if (sorted) {
       // Remove the shared suffix before comparing variable-length fractions.
@@ -461,7 +471,19 @@ async function inspect(request, demo) {
   };
   // These references and private Outlook folder keys live only in this world.
   const folderHandles = globalThis.outlookFolders ??= new Map();
-  if (['folders','folder_info','open_folder'].includes(action)) {
+  if (['folders','folder_info','open_folder','expand_folder'].includes(action)) {
+    const expander = el => {
+      const buttons = [...el.querySelectorAll('button,[role=button]')].filter(button => {
+        if (button.closest('[role=treeitem]') !== el || !outsideMail(button) ||
+            button.closest('a,form,[role=link],[role=menu],[disabled],[aria-disabled=true],[aria-haspopup]') ||
+            button.matches('[form],[formaction],[popovertarget],[aria-expanded=true]') ||
+            button.querySelector('a,button,[role=button],[role=link]')) return false;
+        const label = button.getAttribute('aria-label')?.trim() || '';
+        return /^(expand|expand folder|show subfolders|rozwiń|rozwiń folder|pokaż podfoldery)$/i.test(label) ||
+          (!label && button.matches('[data-testid=folder-expander]'));
+      });
+      return buttons.length === 1 ? buttons[0] : null;
+    };
     const tree = () => {
       const shown = new Set(folderItems());
       const recognized = new Set([...shown].filter(el => folderName(el) !== 'unknown')
@@ -543,15 +565,15 @@ async function inspect(request, demo) {
           if (!name || name.length > 256) { rejected.missing_label++; continue; }
           stack.push({el,key,name,closed});
           if (key) keys.set(key,(keys.get(key) || 0) + 1);
-          if (builtin) continue;
-          if (!selectable) {
+          if (!builtin && !selectable) {
             rejected.unavailable_control++; continue;
           }
-          if (!key) structure.node_bound++;
+          if (!key && !builtin) structure.node_bound++;
           const path = stack.filter(node => !node.group).map(node => node.name);
           const identity = displayPath(path);
           counts.set(identity, (counts.get(identity) || 0) + 1);
-          entries.push({el,key,path,identity,chain:stack.slice(),collapsed:closed,selected:folderSelected(el)});
+          entries.push({el,key,path,identity,chain:stack.slice(),collapsed:closed,selected:folderSelected(el),
+            builtin,button:closed ? expander(el) : null});
         }
       }
       const unique = entry => counts.get(entry.identity) === 1 &&
@@ -563,17 +585,19 @@ async function inspect(request, demo) {
     const samePath = (a,b) => a.identity === b.identity && a.chain.length === b.chain.length &&
       a.chain.every((node,i) => sameDestination(node,b.chain[i]) && node.name === b.chain[i].name &&
         node.group === b.chain[i].group && node.label === b.chain[i].label);
-    const info = (entry,folder_id) => ({folder_id,path:entry.path,selected:entry.selected,collapsed:entry.collapsed});
+    const info = (entry,ref) => ({folder_id:entry.builtin ? null : ref,expand_id:entry.button ? ref : null,
+      path:entry.path,selected:entry.selected,collapsed:entry.collapsed});
     const {entries,unique,collapsed,unavailable,rejected,structure} = tree();
     if (action === 'folders') {
       folderHandles.clear();
-      const page = entries.slice(request.offset,request.offset+limit).map((entry,i) => {
+      const available = entries.filter(entry => !entry.builtin || entry.button);
+      const page = available.slice(request.offset,request.offset+limit).map((entry,i) => {
         if (!unique(entry)) return info(entry,null);
         const ref = batch + '-f' + i;
         folderHandles.set(ref,{...entry,href:location.href,created:performance.now()});
         return info(entry,ref);
       });
-      return {entries:page,total:entries.length,collapsed,unavailable,rejected,structure};
+      return {entries:page,total:available.length,collapsed,unavailable,rejected,structure};
     }
     const saved = folderHandles.get(id);
     const matches = saved && entries.filter(entry => sameDestination(saved,entry));
@@ -581,6 +605,32 @@ async function inspect(request, demo) {
         matches.length !== 1 || !unique(matches[0]) || !samePath(saved,matches[0]) ||
         saved.chain.some((node,i) => node.el !== matches[0].chain[i].el)) return fail('stale_folder');
     if (action === 'folder_info') return info(matches[0],id);
+    if (action === 'expand_folder') {
+      if (!saved.button || saved.button !== matches[0].button || !saved.collapsed ||
+          !matches[0].collapsed) return fail('stale_folder');
+      folderHandles.clear();
+      clearHandles();
+      const scope = () => JSON.stringify([location.href,currentView(),folderContext(),search()?.value]);
+      const before = scope();
+      saved.button.click();
+      let previous;
+      const verified = await wait(() => {
+        if (scope() !== before) return fail('expansion_unconfirmed');
+        const now = tree();
+        const opened = now.entries.filter(e => sameDestination(saved,e));
+        if (busy() || opened.length !== 1 || !now.unique(opened[0]) || !samePath(saved,opened[0]) ||
+            !opened[0].el.matches('[aria-expanded=true]')) {
+          previous = null;
+          return null;
+        }
+        const shape = JSON.stringify(now.entries.map(e => [e.path,e.key,e.collapsed]));
+        if (shape === previous) return true;
+        previous = shape;
+        return null;
+      });
+      return verified || fail('expansion_unconfirmed');
+    }
+    if (saved.builtin || matches[0].builtin) return fail('stale_folder');
     folderHandles.clear();
     clearHandles();
     globalThis.outlookSearch = undefined;
@@ -679,6 +729,184 @@ async function inspect(request, demo) {
     });
     return confirmed || fail('navigation_unconfirmed');
   }
+  if (action === 'browse' || action === 'resolve') {
+    // A continuation belongs to exactly one verified Outlook view. Consume
+    // it before scrolling, including when a redraw fails verification.
+    const resolving = action === 'resolve';
+    const prior = request.cursor && globalThis.outlookBrowse;
+    if (request.cursor && (!prior || prior.cursor !== request.cursor ||
+        prior.scope !== request.scope || performance.now() - prior.created >= 120000))
+      return fail('stale_cursor');
+    dropCursor();
+    clearHandles();
+    const invalid = () => fail(resolving ? 'stale_reference' : prior ? 'stale_cursor' : 'mail_not_ready');
+    const view = currentView();
+    const verified = globalThis.outlookSearch;
+    const context = () => JSON.stringify([location.href,currentView(),folderContext(),search()?.value]);
+    const start = context();
+    const sameView = () => start === context() && (!view.search_active ||
+      (verified && verified.input === search() && verified.query === verified.input.value &&
+       verified.context === folderContext() && verified.path === location.href));
+    if (busy() || !sameView() || (prior && prior.context !== start)) return invalid();
+
+    // Never scroll the document, a reading pane, a folder tree or a
+    // container shared by different lists. Only move one viewport at a time.
+    const scroller = root => {
+      for (let el = root; el && el !== document.body && el !== document.documentElement; el = el.parentElement) {
+        if (!shell(el) || el.querySelector(readingPane + ',[role=tree],'+bodySelector) ||
+            el.querySelectorAll('[role=listbox]').length > 1) return null;
+        if (/^(auto|scroll|overlay)$/.test(getComputedStyle(el).overflowY) && el.clientHeight > 0) return el;
+      }
+      return null;
+    };
+    const sample = () => {
+      if (busy() || !sameView()) return null;
+      const all = rows();
+      if (all.length > 256 || (!all.length && !emptyResult(!view.search_active))) return null;
+      const root = all[0]?.closest('[role=listbox],#MailList');
+      if (all.some(row => !root || row.closest('[role=listbox],#MailList') !== root)) return null;
+      const keys = all.map(key);
+      if (keys.some(k => !k || k.length > 8192) || new Set(keys).size !== keys.length) return null;
+      const itemIds = all.map(itemKey).filter(Boolean);
+      if (new Set(itemIds).size !== itemIds.length) return null;
+      const fields = all.map(row => JSON.stringify(header(row, view)));
+      let parent = all[0]?.parentElement;
+      while (parent && !all.every(row => parent.contains(row))) parent = parent.parentElement;
+      const scroll = parent && scroller(parent);
+      return {all,keys,fields,scroll,top:scroll?.scrollTop ?? 0};
+    };
+    const equal = (a,b) => a.top === b.top && a.keys.length === b.keys.length &&
+      a.keys.every((k,i) => k === b.keys[i] && a.fields[i] === b.fields[i]);
+    let page = sample();
+    if (!page || (prior && !equal(prior,page))) return invalid();
+    if (view.search_active && (verified.rows.length !== page.keys.length ||
+        verified.rows.some((item,i) => item.key !== page.keys[i]))) return invalid();
+    const seen = prior?.seen ?? new Set();
+    const seenItems = prior?.seenItems ?? new Set();
+    const more = p => p.scroll && p.top + p.scroll.clientHeight < p.scroll.scrollHeight - 1;
+    let offset = prior?.offset ?? 0;
+    // A remembered scroll position is only a hint within the same document
+    // and view. Fingerprints below still have to match before issuing any ID.
+    let positions = globalThis.outlookPositions;
+    if (positions?.scope !== request.scope || positions?.context !== start) {
+      dropPositions();
+      positions = {scope:request.scope,context:start,values:new Map(),timer:setTimeout(dropPositions,900000)};
+      globalThis.outlookPositions = positions;
+    }
+    const position = resolving && positions.values.get(request.tag);
+    if (position && page.scroll && Math.abs(page.top - position.top) > 1) {
+      const scroll = page.scroll;
+      if (position.top > scroll.scrollHeight - scroll.clientHeight + 1) return invalid();
+      scroll.scrollTop = position.top;
+      let candidate;
+      const restored = await wait(() => {
+        if (!sameView()) return {invalid:true};
+        const now = sample();
+        if (!now || now.scroll !== scroll || Math.abs(now.top - position.top) > 1) {
+          candidate = null;
+          return null;
+        }
+        if (candidate && equal(candidate,now) && performance.now()-candidate.since >= 150) return now;
+        if (!candidate || !equal(candidate,now)) candidate = {...now,since:performance.now()};
+        return null;
+      });
+      if (!restored || restored.invalid) return invalid();
+      page = restored;
+    }
+    if (prior && offset === page.keys.length) {
+      if (!more(page) || !page.keys.length) return invalid();
+      const last = page;
+      const scroll = last.scroll;
+      scroll.scrollTop = last.top + Math.max(1,Math.floor(scroll.clientHeight * 0.6));
+      let candidate;
+      const advanced = await wait(() => {
+        if (!sameView()) return {invalid:true};
+        const now = sample();
+        if (!now || now.scroll !== scroll || now.top <= last.top || !now.keys.length) {
+          candidate = null;
+          return null;
+        }
+        if (candidate && equal(candidate,now) &&
+            (now.keys.some(k => !seen.has(k)) || performance.now() - candidate.since >= 450)) return now;
+        if (!candidate || !equal(candidate,now)) candidate = {...now,since:performance.now()};
+        return null;
+      });
+      if (!advanced || advanced.invalid) return invalid();
+      // Require a contiguous suffix/prefix overlap. A changed header,
+      // missing boundary or repeated older key cannot silently skip a row.
+      const first = last.keys.indexOf(advanced.keys[0]);
+      offset = last.keys.length - first;
+      if (first < 0 || offset > advanced.keys.length ||
+          last.keys.slice(first).some((k,i) => k !== advanced.keys[i] || last.fields[first+i] !== advanced.fields[i]) ||
+          advanced.keys.slice(offset).some(k => seen.has(k)) ||
+          advanced.all.slice(offset).some(row => seenItems.has(itemKey(row)))) return invalid();
+      page = advanced;
+    }
+
+    // Only session-scoped fingerprints cross the private pipe. Match exact
+    // bounded header fields as well as both Outlook keys and the source view.
+    const source = [location.origin, location.pathname, view, view.search_active ? verified.query : null,
+      selectedFolders().map(el => folderKey(el) || (folderName(el) === 'unknown' ? nodeKey(el) : folderName(el)))];
+    const fingerprint = async i => {
+      const material = JSON.stringify([request.scope,source,page.keys[i],page.fields[i]]);
+      if (demo) {
+        // about:blank has no Web Crypto digest. Random handles suffice for
+        // synthetic rows in this document. Production always requires HTTPS.
+        const map = globalThis.outlookDemoRefs ??= new Map();
+        if (!map.has(material)) {
+          if (map.size >= 512) map.delete(map.keys().next().value);
+          map.set(material,crypto.getRandomValues(new Uint32Array(8)));
+        }
+        return [...map.get(material)].map(n => n.toString(16).padStart(8,'0')).join('');
+      }
+      const bytes = await crypto.subtle.digest('SHA-256',new TextEncoder().encode(material));
+      return [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2,'0')).join('');
+    };
+    const end = resolving ? page.keys.length : Math.min(offset + limit,page.keys.length,offset + 512 - seen.size);
+    let indices = Array.from({length:end-offset},(_,i) => offset+i);
+    const tags = await Promise.all(indices.map(fingerprint));
+    // Digesting yields to the page. Revalidate the whole snapshot before
+    // assigning a fresh short-lived read handle to a current DOM node.
+    const current = sample();
+    if (!current || !equal(page,current)) return invalid();
+    if (resolving) {
+      indices = indices.filter(i => tags[i] === request.tag);
+      if (indices.length !== 1) return invalid();
+    }
+    const selected = indices.map(i => current.all[i]);
+    const result = snapshot(selected,current.all.length,false);
+    for (const handle of handles.values()) handle.browsed = true;
+    const bindings = indices.map((i,n) => ({
+      tag:resolving ? request.tag : tags[n],kind:itemKey(current.all[i]) ? 'item' : 'conversation'
+    }));
+    if (view.search_active) verified.rows = capture(current.all);
+    let coverage = 'current_view';
+    if (!resolving) {
+      clearTimeout(positions.timer);
+      positions.timer = setTimeout(dropPositions,900000);
+      for (const [n,i] of indices.entries()) {
+        seen.add(current.keys[i]);
+        const item = itemKey(current.all[i]);
+        if (item) seenItems.add(item);
+        if (current.scroll) {
+          positions.values.delete(tags[n]);
+          positions.values.set(tags[n],{top:current.top});
+          if (positions.values.size > 200) positions.values.delete(positions.values.keys().next().value);
+        }
+      }
+      if (end < current.keys.length || more(current)) {
+        if (seen.size >= 512) coverage = 'scan_limit';
+        else {
+          coverage = 'more';
+          const pending = {cursor:request.next,scope:request.scope,context:start,created:performance.now(),
+            keys:current.keys,fields:current.fields,top:current.top,offset:end,seen,seenItems};
+          globalThis.outlookBrowse = pending;
+          pending.timer = setTimeout(dropCursor,120000);
+        }
+      } else coverage = current.scroll ? 'scroll_end' : 'rendered_only';
+    }
+    return {result,bindings,coverage};
+  }
   if (action === 'list' || action === 'filter') {
     // Rust applies the same privacy policy as the public header response.
     // Keep an immutable row binding while it filters bounded header pages.
@@ -731,6 +959,7 @@ async function inspect(request, demo) {
       globalThis.outlookSearch = {...previous,rows:capture(initial)};
       return snapshot(initial);
     }
+    dropPositions();
     input.focus();
     if (document.activeElement !== input || !shell(input)) return fail('search_unavailable');
     Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, query);
