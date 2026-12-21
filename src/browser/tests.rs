@@ -3,6 +3,7 @@ mod browsing;
 mod consistency;
 mod conversations;
 mod folders;
+mod links;
 mod routed;
 const SIMULATE: &str = concat!(
     "function(args) { const location = args.location; return (",

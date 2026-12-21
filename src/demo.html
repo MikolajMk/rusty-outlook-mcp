@@ -96,6 +96,11 @@ function render(query, retained = new Map(), subset = null) {
       body.setAttribute('role','document');
       body.dataset.convid = row.dataset.convid;
       body.textContent = text;
+      if (index === 4) {
+        body.insertAdjacentHTML('beforeend', ' Ticket #123456. ' +
+          '<a href="https://build.example.test/results?buildId=2345678">Pipeline</a>. ' +
+          '<a href="https://storage.example.test/file?sig=DEMO_SECRET">Signed file</a>. OTP 887766.');
+      }
       pane.replaceChildren(body);
     };
     list.append(row);

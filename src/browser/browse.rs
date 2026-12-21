@@ -284,7 +284,8 @@ impl Browser {
             bindings,
             coverage,
         } = serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-        let masked = result.validate(&batch, limit)?;
+        // Only menu Full Access and the offline demo can enter this operation.
+        let masked = result.validate(&batch, limit, Disclosure::Full)?;
         if result.headers.len() != bindings.len()
             || result.more_rendered
             || result.rendered_rows > 256

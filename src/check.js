@@ -265,16 +265,30 @@ async function inspect(request, demo) {
     delete globalThis.outlookRevoked;
     handles.clear();
   };
-  // Read only painted text nodes. Never copy attributes, HTML, hidden preheaders,
-  // form values or common quoted reply blocks. Bound work even for deep mail.
+  // Read only painted text. A confirmed body under Full Access can also
+  // include the destination of a visible, labelled HTTP(S) anchor. Never
+  // click a link, load its target or copy other attributes or HTML.
   const replySeparator = '[id="divRplyFwdMsg" i],[id="x_divRplyFwdMsg" i]';
   const quotes = 'blockquote,.gmail_quote,' + replySeparator;
-  const plain = (root, cap) => {
+  const plain = (root, cap, includeLinks = false) => {
     if (!visible(root)) return null;
     const exclude = 'script,style,template,noscript,svg,iframe,object,form,input,button,textarea,select,' +
       '[contenteditable=true],[role=dialog],blockquote,.gmail_quote,[data-testid=preview]';
     const blocks = new WeakSet();
+    const anchors = includeLinks ? new WeakMap() : null;
     let node = root, text = '', count = 0;
+    const addDestination = anchor => {
+      const label = text.slice(anchors.get(anchor)).trim();
+      const raw = anchor.getAttribute('href');
+      if (!label || !raw || raw.length > 4096 || !/^https?:\/\//i.test(raw) ||
+          /[\u0000-\u001f\u007f\\]/.test(raw)) return;
+      // Use the literal attribute. A relative address must never acquire
+      // Outlook's origin. Rust applies the same filter as for pasted URLs.
+      try {
+        const url = new URL(raw);
+        if (url.href !== label && raw !== label) text += ' (' + url.href + ')';
+      } catch { /* malformed destinations are not mail text */ }
+    };
     const line = () => { if (text && !text.endsWith('\n')) text += '\n'; };
     while (node && text.length <= cap * 2) {
       if (++count > 16000) return null;
@@ -285,6 +299,8 @@ async function inspect(request, demo) {
         const style = getComputedStyle(node);
         if (!node.matches(exclude) && visible(node) && parseFloat(style.fontSize) !== 0 &&
             style.color !== 'rgba(0, 0, 0, 0)' && style.webkitTextFillColor !== 'rgba(0, 0, 0, 0)') {
+          if (anchors && node instanceof HTMLAnchorElement && node.hasAttribute('href'))
+            anchors.set(node,text.length);
           if (node.tagName === 'BR') text += '\n';
           if (['block','list-item','table-row','table'].includes(style.display)) {
             blocks.add(node);
@@ -297,6 +313,7 @@ async function inspect(request, demo) {
         text += node.data.slice(0, cap * 2 + 2);
       }
       while (node) {
+        if (anchors?.has(node)) addDestination(node);
         if (blocks.has(node)) line();
         if (node === root) { node = null; break; }
         if (node.nextSibling) { node = node.nextSibling; break; }
@@ -1595,7 +1612,7 @@ async function inspect(request, demo) {
     if (previous !== undefined && (!bound || !previous || !visitTextNodes(body, node => !previous.has(node))))
       return pending('stale_body');
     if (needsBinding && !bound) return pending('identity_unconfirmed');
-    const text = plain(body, max_chars + 513);
+    const text = plain(body, max_chars + 513, request.include_links === true);
     if (!text) return pending('empty_body');
     if (candidate?.row === row && candidate.body === body && candidate.text === text &&
         candidate.itemid === itemid && candidate.messageid === messageid && candidate.convid === convid) {

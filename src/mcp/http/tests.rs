@@ -397,6 +397,13 @@ async fn folder_paths_and_navigation_require_full_access() {
         assert!(!status.to_string().contains("North"));
         let page = client.tool("outlook_list_visible", json!({})).await;
         assert_eq!(page["headers"][0]["subject"], "Northern pipeline");
+        let read = json!({"id":page["headers"][0]["id"]});
+        let data = client.tool("outlook_read", read.clone()).await;
+        let text = data["message"]["text"].as_str().unwrap();
+        assert!(text.contains("Ticket #123456"));
+        assert!(text.contains("Pipeline (https://build.example.test/results?buildId=2345678)"));
+        assert_eq!(data["redacted"], true);
+        assert!(!data.to_string().contains("DEMO_SECRET") && !data.to_string().contains("887766"));
         let page = client.tool(folders, json!({})).await;
         let south = json!({"target":"folder","folder_id":page["folders"][3]["folder_id"]});
         assert_eq!(
@@ -404,6 +411,10 @@ async fn folder_paths_and_navigation_require_full_access() {
             "custom"
         );
         assert!(menu.test_command("select", Some(Policy::Headers)));
+        assert_eq!(
+            client.tool("outlook_read", read).await["code"],
+            "access_denied"
+        );
         assert_eq!(client.tool(nav, south).await["code"], "access_denied");
         server.abort();
     })

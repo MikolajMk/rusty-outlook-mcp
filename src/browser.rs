@@ -2,7 +2,7 @@
 //! unexpected fields, exception descriptions or Chrome identifiers to a client.
 use crate::pipe::{Chrome, Window};
 use crate::policy::{Access, Destination, Mode, Request, valid_id};
-use crate::privacy::{clean, normalize};
+use crate::privacy::{Disclosure, clean, normalize};
 mod browse;
 mod folders;
 mod review;
@@ -142,7 +142,7 @@ pub(crate) struct Header {
     truncated: bool,
 }
 impl Headers {
-    fn validate(&mut self, batch: &str, limit: u8) -> Result<Vec<bool>> {
+    fn validate(&mut self, batch: &str, limit: u8, disclosure: Disclosure) -> Result<Vec<bool>> {
         if self.matched_rows > self.rendered_rows
             || self.headers.len() != self.matched_rows.min(u32::from(limit)) as usize
             || self.more_rendered != (self.matched_rows > u32::from(limit))
@@ -162,7 +162,7 @@ impl Headers {
             {
                 return Err(Failure::InvalidResponse);
             }
-            redacted.push(header.filter()?);
+            redacted.push(header.filter(disclosure)?);
         }
         Ok(redacted)
     }
@@ -180,7 +180,7 @@ impl Header {
         .any(|value| normalize(value, false).to_lowercase().contains(needle))
     }
 
-    fn filter(&mut self) -> Result<bool> {
+    fn filter(&mut self, disclosure: Disclosure) -> Result<bool> {
         static DATE_TIME: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
             regex::Regex::new(
                 r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,7})?Z?$",
@@ -207,7 +207,7 @@ impl Header {
                 if raw.chars().count() > cap + 512 {
                     return Err(Failure::InvalidResponse);
                 }
-                let safe = clean(raw, cap, false);
+                let safe = disclosure.clean(raw, cap, false, raw.chars().count() == cap + 512);
                 changed |= safe.redacted;
                 self.truncated |= safe.truncated;
                 *raw = safe.value;
@@ -226,7 +226,7 @@ struct MessageChoices {
 }
 
 impl MessageChoices {
-    fn response(mut self, batch: &str) -> Result<Value> {
+    fn response(mut self, batch: &str, disclosure: Disclosure) -> Result<Value> {
         if !(2..=10).contains(&self.choices.len())
             || (self.more_rendered && self.choices.len() != 10)
             || (self.snapshot_bound && (!self.opened || self.more_rendered))
@@ -244,7 +244,7 @@ impl MessageChoices {
             {
                 return Err(Failure::InvalidResponse);
             }
-            redacted |= header.filter()?;
+            redacted |= header.filter(disclosure)?;
         }
         if self.snapshot_bound {
             // Different raw labels can become indistinguishable after filtering.
@@ -789,7 +789,7 @@ impl Browser {
         if header.id.as_deref() != Some(id) {
             return Err(Failure::StaleId);
         }
-        header.filter()?;
+        header.filter(Disclosure::Strict)?;
         Ok(header)
     }
 
@@ -801,13 +801,14 @@ impl Browser {
         request: Request,
         confirm: impl FnMut(Review<'_>) -> Result<()>,
     ) -> Result<Value> {
-        self.reviewed_with_status(request, confirm)
+        self.reviewed_with_status(request, Disclosure::Strict, confirm)
             .map(|(data, _)| data)
     }
 
     pub fn reviewed_with_status(
         &mut self,
         request: Request,
+        disclosure: Disclosure,
         mut confirm: impl FnMut(Review<'_>) -> Result<()>,
     ) -> Result<(Value, Status)> {
         let filter = match &request {
@@ -829,7 +830,7 @@ impl Browser {
             Request::List { query, .. } => query.clone(),
             _ => return Err(Failure::AccessDenied),
         };
-        let result = self.data(request)?;
+        let result = self.with_rendering(|b| b.extract(request, disclosure))?;
         confirm(Review::Share {
             result: &result,
             filter: filter.as_deref(),
@@ -844,8 +845,9 @@ impl Browser {
         Ok((result, status))
     }
 
+    #[cfg(test)]
     fn data(&mut self, request: Request) -> Result<Value> {
-        self.with_rendering(|browser| browser.extract(request))
+        self.with_rendering(|browser| browser.extract(request, Disclosure::Strict))
     }
 
     fn with_rendering<T>(&mut self, run: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
@@ -868,20 +870,23 @@ impl Browser {
         result
     }
 
-    fn extract(&mut self, request: Request) -> Result<Value> {
+    fn extract(&mut self, request: Request, disclosure: Disclosure) -> Result<Value> {
         match request {
-            Request::List { limit, query } => self.headers("list", limit, query),
-            Request::Search { limit, query } => self.headers("search", limit, Some(query)),
+            Request::List { limit, query } => self.mail_headers("list", limit, query, disclosure),
+            Request::Search { limit, query } => {
+                self.mail_headers("search", limit, Some(query), disclosure)
+            }
             Request::Read { id, max_chars } => {
                 let batch = Uuid::new_v4().simple().to_string();
                 let raw = self.evaluate(
                     INSPECT,
-                    json!({"action":"read","id":id,"max_chars":max_chars,"batch":batch}),
+                    json!({"action":"read","id":id,"max_chars":max_chars,"batch":batch,
+                       "include_links":disclosure==Disclosure::Full}),
                 )?;
                 if raw.get("choices").is_some() {
                     let result = serde_json::from_value::<MessageChoices>(raw)
                         .map_err(|_| Failure::InvalidResponse)
-                        .and_then(|choices| choices.response(&batch));
+                        .and_then(|choices| choices.response(&batch, disclosure));
                     if result.is_err() {
                         // Discard inaccessible choices without losing the
                         // previous-body tracking used to prevent stale reads.
@@ -902,7 +907,8 @@ impl Browser {
                 {
                     return Err(Failure::InvalidResponse);
                 }
-                let safe = clean(&body.text, usize::from(max_chars), true);
+                let safe =
+                    disclosure.clean(&body.text, usize::from(max_chars), true, body.truncated);
                 if safe.value.trim().is_empty() {
                     return Err(Failure::ReadingPaneUnconfirmed(PaneIssue::EmptyBody));
                 }
@@ -917,7 +923,12 @@ impl Browser {
     // Keep local matching on the same side of the privacy boundary as
     // truncation and masking. Chrome rechecks the entire binding before
     // creating any usable handles. No query is submitted to Outlook here.
-    fn local_matches(&mut self, batch: &str, query: &str) -> Result<Vec<usize>> {
+    fn local_matches(
+        &mut self,
+        batch: &str,
+        query: &str,
+        disclosure: Disclosure,
+    ) -> Result<Vec<usize>> {
         // Even maximally escaped header fields must fit the private CDP frame.
         const CHUNK: usize = 20;
         let needle = normalize(query, false).to_lowercase();
@@ -937,7 +948,7 @@ impl Browser {
                 return Err(Failure::InvalidResponse);
             }
             for mut header in page.headers {
-                header.filter()?;
+                header.filter(disclosure)?;
                 if header.matches(&needle) {
                     matches.push(offset);
                 }
@@ -949,12 +960,23 @@ impl Browser {
         }
     }
 
+    #[cfg(test)]
     fn headers(&mut self, action: &str, limit: u8, query: Option<String>) -> Result<Value> {
+        self.mail_headers(action, limit, query, Disclosure::Strict)
+    }
+
+    fn mail_headers(
+        &mut self,
+        action: &str,
+        limit: u8,
+        query: Option<String>,
+        disclosure: Disclosure,
+    ) -> Result<Value> {
         let batch = Uuid::new_v4().simple().to_string();
         let mut request = json!({"action":action,"limit":limit,"batch":batch});
         if let Some(q) = query {
             if action == "list" {
-                request["matches"] = json!(self.local_matches(&batch, &q)?);
+                request["matches"] = json!(self.local_matches(&batch, &q, disclosure)?);
             } else {
                 request["query"] = json!(q);
             }
@@ -962,7 +984,7 @@ impl Browser {
         let raw = self.evaluate(INSPECT, request)?;
         let mut page: Headers =
             serde_json::from_value(raw).map_err(|_| Failure::InvalidResponse)?;
-        let redacted = page.validate(&batch, limit)?.contains(&true);
+        let redacted = page.validate(&batch, limit, disclosure)?.contains(&true);
         Ok(
             json!({"headers":page.headers,"more_rendered":page.more_rendered,
             "view":page.view, "rendered_rows":page.rendered_rows, "matched_rows":page.matched_rows,

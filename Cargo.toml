@@ -1,6 +1,6 @@
 [package]
 name = "outlook-mcp"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 publish = false
 description = "Local MCP server for Outlook Web with an isolated Chrome session"
@@ -11,6 +11,7 @@ http-body-util = "0.1"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+percent-encoding = "2"
 regex = "1"
 rustix = { version = "1.1", features = ["event"] }
 rmcp = { version = "3.16", default-features = false, features = ["server", "transport-io", "transport-streamable-http-server"] }
@@ -19,6 +20,7 @@ serde_json = "1"
 tempfile = "3"
 subtle = "2"
 tokio = { version = "1", features = ["macros", "net", "rt", "sync", "signal", "time"] }
+url = "2.5.9"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]

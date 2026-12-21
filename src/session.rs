@@ -1,10 +1,10 @@
 //! Chrome is owned by a single worker. Serialize UI actions and bound the queue
 //! so cancelled requests cannot accumulate or run after a session closes.
 use crate::browser::{Browser, Failure};
-#[cfg(test)]
 use crate::menu::Policy;
 use crate::menu::{Controller, Listener, Phase};
 use crate::policy::{Access, Mode, Request};
+use crate::privacy::Disclosure;
 use crate::profile::Profile;
 use serde_json::{Value, json};
 use std::sync::{
@@ -268,7 +268,12 @@ impl Session {
         ) {
             browser.browse_operation(&req, active)
         } else {
-            browser.reviewed_with_status(req, |decision| {
+            let disclosure = if demo || policy == Some(Policy::Full) {
+                Disclosure::Full
+            } else {
+                Disclosure::Strict
+            };
+            browser.reviewed_with_status(req, disclosure, |decision| {
                 active()?;
                 if !demo && policy.is_none() {
                     decision.confirm(active)?;
