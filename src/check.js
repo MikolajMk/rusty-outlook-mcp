@@ -467,7 +467,7 @@ async function inspect(request, demo) {
       if (expected && list.filter(row => key(row) === expected).length === 1 &&
           thread.scope === threadScope(active[0])) return thread;
     }
-    thread.stop();
+    thread.stop('view');
   };
   if (action === 'list' || action === 'filter') currentThread();
   const snapshot = (items, rendered_rows = items.length, sort = true) => {
@@ -1079,9 +1079,9 @@ async function inspect(request, demo) {
   const resumed = !opening && !item.choice ? currentThread() : undefined;
   const single = resumed?.members.size === 1;
   const knownPanes = globalThis.outlookKnownPanes ??= new WeakMap();
-  const refreshRequired = () => {
-    resumed?.stop();
-    return fail({reading_pane_unconfirmed:'conversation_refresh_required'});
+  const refreshRequired = (cause = 'membership') => {
+    resumed?.stop(cause);
+    return fail({reading_pane_unconfirmed:{conversation_refresh_required:cause}});
   };
   const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form,' + quotes;
   const paneRoots = () => [...document.querySelectorAll(readingPane)]
@@ -1444,6 +1444,7 @@ async function inspect(request, demo) {
       if (!active) return;
       active = false;
       guard.reason = reason || 'pane';
+      if (guard.record) guard.record.reason = guard.reason;
       observer.disconnect();
       ancestors.disconnect();
       clearTimeout(timer);
@@ -1477,6 +1478,10 @@ async function inspect(request, demo) {
           if (scope && r.type === 'attributes' &&
               ['data-loaded','data-is-focus-visible','aria-description','aria-describedby','tabindex'].includes(r.attributeName))
             continue;
+          // Only a complete, fingerprinted single message can survive a
+          // presentation update. Text, links and node changes always revoke.
+          if (guard.fingerprint && r.type === 'attributes' &&
+              ['class','style','title','width','height'].includes(r.attributeName)) continue;
           return r.type === 'attributes' ? 'body_attribute' : 'body_content';
         }
         if (r.type === 'attributes') {
@@ -1504,9 +1509,10 @@ async function inspect(request, demo) {
     const path = new WeakSet();
     const removed = records => records.some(r => [...r.removedNodes].some(el => path.has(el)));
     const ancestors = new MutationObserver(records => { if (removed(records)) stop('pane'); });
-    // Without a named pane, watch the verified single body and protect
-    // its ancestor chain without observing the entire mailbox document.
-    const watched = root === document ? replies[0].body : root;
+    // A single message has no sibling headers to bind. Protect its body
+    // and ancestor chain independently of Outlook's toolbar and controls.
+    // Groups still require observation of the complete pane.
+    const watched = replies.length === 1 ? replies[0].body : root;
     for (let el = watched; el.parentNode; el = el.parentNode) {
       path.add(el);
       ancestors.observe(el.parentNode, {childList:true});
@@ -1532,8 +1538,11 @@ async function inspect(request, demo) {
   const rememberPane = (root, replies, fields, row) => {
     const thread = watchPane(root, replies, fields, row);
     globalThis.outlookThread = thread;
-    knownPanes.set(row, item.convid);
-    for (const {body} of replies) knownPanes.set(body, item.convid);
+    // Keep only a fixed refusal reason with retired DOM nodes. Never
+    // retain the observer (or its fingerprint) through this weak map.
+    thread.record = {key:item.convid};
+    knownPanes.set(row, thread.record);
+    for (const {body} of replies) knownPanes.set(body, thread.record);
     // Preserve a previously confirmed search only across this exact
     // transition. The search operation rechecks the input and rows.
     const before = new URL(item.path);
@@ -1548,6 +1557,7 @@ async function inspect(request, demo) {
   };
   const singleKeys = c => [c.itemid, c.messageid, c.convid];
 
+  const settleMs = demo ? 350 : 1000;
   let reason = 'missing_body';
   let sawGroup = false;
   let candidate;
@@ -1558,7 +1568,7 @@ async function inspect(request, demo) {
     return null;
   };
   const sample = () => {
-    if (resumed && currentThread() !== resumed) return refreshRequired();
+    if (resumed && currentThread() !== resumed) return refreshRequired(resumed.reason);
     if (pinned) {
       const issue = invalidation();
       if (issue) return expired(issue);
@@ -1588,14 +1598,16 @@ async function inspect(request, demo) {
     const choice = item.choice;
     // Losing the observer cannot turn a changed pane into a direct read,
     // even if siblings disappear or the selected row is remounted.
-    if (!opening && !choice && !resumed && !item.itemid && item.convid &&
-        (knownPanes.get(row) === item.convid || candidates.some(c => knownPanes.get(c.body) === item.convid)))
-      return refreshRequired();
+    if (!opening && !choice && !resumed && !item.itemid && item.convid) {
+      const prior = [row, ...candidates.map(c => c.body)].map(node => knownPanes.get(node))
+        .find(record => record?.key === item.convid);
+      if (prior) return refreshRequired(prior.reason || 'pane');
+    }
     const unkeyed = !!pinned || (!choice && !item.itemid && candidates.length > 1 &&
       candidates.every(c => !c.itemid && !c.messageid));
     if (resumed && (root !== resumed.root || resumed.members.size !== candidates.length ||
         (!single && !unkeyed))) return refreshRequired();
-    if (unkeyed && !opening && !pinned && !resumed) return refreshRequired();
+    if (unkeyed && !opening && !pinned && !resumed) return refreshRequired('pane');
     if (unkeyed && root === document) return conflict('missing_pane');
     if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return expired('membership');
     if (unkeyed && !bindUnkeyed(root, candidates)) return conflict('missing_reply_key');
@@ -1604,7 +1616,7 @@ async function inspect(request, demo) {
       const expected = verified.members.get(c.body);
       return expected?.owner !== c.owner ||
         JSON.stringify(single ? singleKeys(c) : unkeyedHeader(c)) !== JSON.stringify(expected.fields);
-    })) return resumed ? refreshRequired() : expired('reply_header');
+    })) return resumed ? refreshRequired('reply_header') : expired('reply_header');
     const wantsItem = !!(choice || item.itemid);
     const matches = candidates.filter(c => {
       if (pinned) return c.owner === choice.owner && c.body === choice.body;
@@ -1646,7 +1658,7 @@ async function inspect(request, demo) {
         // Outlook can paint headers first and hydrate buttons and remote
         // content several frames later. Start the lifetime only after a
         // quiet interval. Once issued, a handle can never follow a new body.
-        if (unkeyed && performance.now() - candidate.since < 350) return null;
+        if (unkeyed && performance.now() - candidate.since < settleMs) return null;
         const view = currentView(), context = folderContext(), created = performance.now();
         const guard = candidate.guard;
         if (guard) {
@@ -1703,7 +1715,10 @@ async function inspect(request, demo) {
     if (previous !== undefined && (!bound || !previous || !visitTextNodes(body, node => !previous.has(node))))
       return pending('stale_body');
     if (needsBinding && !bound && !single) return pending('identity_unconfirmed');
-    const text = plain(body, max_chars + 513, request.include_links === true);
+    // A shorter second request still needs to verify the complete original
+    // selection. Only the newly requested budget can cross the private pipe.
+    const budget = single && resumed.fingerprint ? Math.max(max_chars, resumed.budget) : max_chars;
+    const text = plain(body, budget + 513, request.include_links === true);
     if (!text) return pending('empty_body');
     if (candidate?.row === row && candidate.body === body && candidate.text === text &&
         candidate.root === root && candidate.path === location.href && candidate.owner === owner &&
@@ -1711,7 +1726,7 @@ async function inspect(request, demo) {
       // A conversation can initially paint only one reply. Give its siblings
       // time to appear before committing to a single unkeyed message.
       if (!bound && !needsBinding && item.convid) {
-        if (performance.now() - candidate.since < 350) return null;
+        if (performance.now() - candidate.since < settleMs) return null;
         const {route, routeMatches} = conversationRoute();
         candidate = undefined;
         if ((!route || routeMatches) && (root !== document || routeMatches))
@@ -1719,8 +1734,17 @@ async function inspect(request, demo) {
       }
       stale.delete(body);
       const points = Array.from(text);
-      return {text:points.slice(0, max_chars + 512).join(''), truncated:points.length > max_chars + 512,
-              opened:opening, scope:'selected_message'};
+      const thread = globalThis.outlookThread;
+      const result = {text:points.slice(0, max_chars + 512).join(''), truncated:points.length > max_chars + 512,
+        opened:opening, scope:'selected_message'};
+      if (thread?.members.size === 1 && crypto.subtle &&
+          ((single && thread.fingerprint) || (opening && !result.truncated))) {
+        // Compare only text from this already verified single body. This
+        // internal field is removed before the result leaves Chrome.
+        candidate = undefined;
+        result.verify = text;
+      }
+      return result;
     }
     reason = 'unstable_body';
     candidate = {row, body, text, itemid, messageid, convid, owner, root, path:location.href, since:performance.now()};
@@ -1728,6 +1752,20 @@ async function inspect(request, demo) {
   };
   try {
     const result = await wait(sample);
+    if (result?.verify !== undefined) {
+      const thread = globalThis.outlookThread;
+      const bytes = new TextEncoder().encode(JSON.stringify(result.verify));
+      delete result.verify;
+      const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+      if (!thread || currentThread() !== thread) return refreshRequired(thread?.reason || 'pane');
+      if (single) {
+        if (!thread.fingerprint || !digest.every((byte,i) => thread.fingerprint[i] === byte))
+          return refreshRequired('body_content');
+      } else {
+        thread.fingerprint = digest;
+        thread.budget = max_chars;
+      }
+    }
     return result || fail({reading_pane_unconfirmed: typeof reason === 'string' ? reason : diagnostic(reason)});
   } finally {
     pinned?.stop();

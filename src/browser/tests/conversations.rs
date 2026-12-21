@@ -1277,7 +1277,7 @@ fn repeat_unkeyed_folder_read_survives_expired_ids_but_never_extends_thread_life
     assert_eq!(
         b.data(req),
         Err(Failure::ReadingPaneUnconfirmed(
-            PaneIssue::ConversationRefreshRequired
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::Expired)
         ))
     );
 }
@@ -1320,11 +1320,13 @@ fn thread_evidence_does_not_survive_content_link_header_selection_or_scope_chang
         // A new list may reflect a changed row or view, but it cannot vouch for a pane.
         let req = first(&mut b);
         assert_eq!(b.data(fresh), Err(Failure::StaleId));
-        assert_eq!(
-            b.data(req),
-            Err(Failure::ReadingPaneUnconfirmed(
-                PaneIssue::ConversationRefreshRequired
-            )),
+        assert!(
+            matches!(
+                b.data(req),
+                Err(Failure::ReadingPaneUnconfirmed(
+                    PaneIssue::ConversationRefreshRequired(_)
+                ))
+            ),
             "{change}"
         );
         assert_eq!(b.evaluate("function(){return !globalThis.outlookThread && !globalThis.outlookGuard && !globalThis.outlookHandles.size}",Value::Null).unwrap(),true);
@@ -1345,7 +1347,7 @@ fn previously_selected_pane_and_permission_changes_cannot_mint_new_reply_ids() {
     assert_eq!(
         b.data(req),
         Err(Failure::ReadingPaneUnconfirmed(
-            PaneIssue::ConversationRefreshRequired
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::Pane)
         ))
     );
     let request = unkeyed_folder(&mut b, "");
@@ -1356,7 +1358,7 @@ fn previously_selected_pane_and_permission_changes_cannot_mint_new_reply_ids() {
     assert_eq!(
         b.data(req),
         Err(Failure::ReadingPaneUnconfirmed(
-            PaneIssue::ConversationRefreshRequired
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::Pane)
         ))
     );
 }
@@ -1378,7 +1380,7 @@ fn a_route_change_cannot_restore_an_old_conversation_by_returning_to_the_same_ur
     assert_eq!(
         b.data(req),
         Err(Failure::ReadingPaneUnconfirmed(
-            PaneIssue::ConversationRefreshRequired
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::Route)
         ))
     );
     app(&mut b, "if(clicks!==1)throw Error('unexpected click')");
@@ -1486,12 +1488,94 @@ fn single_message_reread_refuses_swaps_edits_and_an_unverified_pane() {
             &format!("{{const body=pane.firstChild,row=list.firstChild;{change};}}"),
         );
         let req = first(&mut b);
-        assert_eq!(
-            full(&mut b, req),
-            Err(Failure::ReadingPaneUnconfirmed(
-                PaneIssue::ConversationRefreshRequired
-            )),
+        assert!(
+            matches!(
+                full(&mut b, req),
+                Err(Failure::ReadingPaneUnconfirmed(
+                    PaneIssue::ConversationRefreshRequired(_)
+                ))
+            ),
             "{change}"
         );
     }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn single_message_reread_ignores_toolbar_changes_but_refuses_a_different_rendering() {
+    let mut b = routed::mailbox();
+    let req = single_search_result(&mut b, false);
+    app(
+        &mut b,
+        r#"
+        list.firstChild.addEventListener('click',()=>{
+            const extra=document.createElement('span');
+            extra.className='extra';
+            extra.style.display='none';
+            extra.textContent='Other content';
+            pane.querySelector('[role=document]').prepend(extra);
+        });
+    "#,
+    );
+    let initial = full(&mut b, req).unwrap();
+    assert!(!initial.to_string().contains("Other content"));
+    assert_eq!(
+        b.evaluate(
+            "function(){return globalThis.outlookThread.fingerprint.length}",
+            Value::Null
+        )
+        .unwrap(),
+        32
+    );
+    app(
+        &mut b,
+        r#"
+        pane.firstChild.insertAdjacentHTML('beforeend','<div role="toolbar"><button>Action</button></div>');
+        pane.querySelector('[role=document]').classList.add('painted');
+        pane.querySelector('a').title='Pipeline status';
+    "#,
+    );
+    let req = first(&mut b);
+    let second = full(&mut b, req).unwrap();
+    assert_eq!(second["message"]["text"], initial["message"]["text"]);
+    assert_eq!(second["message"]["opened"], false);
+    app(
+        &mut b,
+        "pane.querySelector('.extra').style.display='inline'",
+    );
+    let req = first(&mut b);
+    assert_eq!(
+        full(&mut b, req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::BodyContent)
+        ))
+    );
+    app(&mut b, "if(clicks!==1)throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn single_message_reread_cannot_reuse_a_changed_link_or_leak_verification_material() {
+    let mut b = routed::mailbox();
+    let req = single_search_result(&mut b, false);
+    let initial = full(&mut b, req).unwrap();
+    assert!(initial.get("verify").is_none() && initial.get("fingerprint").is_none());
+    let mut small = first(&mut b);
+    if let Request::Read { max_chars, .. } = &mut small {
+        *max_chars = 5;
+    }
+    let limited = full(&mut b, small).unwrap();
+    assert_eq!(limited["message"]["text"], "Pipel");
+    assert_eq!(limited["message"]["truncated"], true);
+    app(
+        &mut b,
+        "pane.querySelector('a').href='https://other.invalid/new'",
+    );
+    let req = first(&mut b);
+    assert_eq!(
+        full(&mut b, req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired(SnapshotChange::BodyAttribute)
+        ))
+    );
 }

@@ -388,7 +388,7 @@ pub struct PaneConflict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneIssue {
-    ConversationRefreshRequired,
+    ConversationRefreshRequired(SnapshotChange),
     RowChanged,
     SelectionUnconfirmed,
     MissingBody,
@@ -512,7 +512,7 @@ impl Failure {
             Self::SearchUnavailable => {
                 "Search unavailable in this view. Check outlook_status before listing headers."
             }
-            Self::ReadingPaneUnconfirmed(PaneIssue::ConversationRefreshRequired) => {
+            Self::ReadingPaneUnconfirmed(PaneIssue::ConversationRefreshRequired(_)) => {
                 "The open conversation can no longer be verified. No text was released. Do not retry automatically. With user approval, return to the folder or repeat the search from Inbox and select the conversation again."
             }
             Self::ReadingPaneUnconfirmed(_) => {

@@ -178,6 +178,10 @@ fn error_payload(error: Failure) -> Value {
             "code":"reading_pane_unconfirmed", "reason":"multiple_bodies",
             "diagnostic":diagnostic, "detail":error.detail()
         }),
+        Failure::ReadingPaneUnconfirmed(PaneIssue::ConversationRefreshRequired(cause)) => json!({
+            "code":"reading_pane_unconfirmed", "reason":"conversation_refresh_required",
+            "diagnostic":{"cause":cause}, "detail":error.detail()
+        }),
         Failure::ReadingPaneUnconfirmed(reason) => json!({
             "code":"reading_pane_unconfirmed", "reason":reason, "detail":error.detail()
         }),
@@ -228,10 +232,11 @@ fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
     assert_eq!(error_payload(change)["code"], "stale_id");
     assert_eq!(error_payload(change)["reason"], "body_content");
     let refresh = error_payload(Failure::ReadingPaneUnconfirmed(
-        PaneIssue::ConversationRefreshRequired,
+        PaneIssue::ConversationRefreshRequired(crate::browser::SnapshotChange::BodyContent),
     ));
     assert_eq!(refresh["code"], "reading_pane_unconfirmed");
     assert_eq!(refresh["reason"], "conversation_refresh_required");
+    assert_eq!(refresh["diagnostic"], json!({"cause":"body_content"}));
     assert!(
         refresh["detail"]
             .as_str()
