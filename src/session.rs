@@ -573,6 +573,7 @@ mod tests {
             folders: true,
             list: true,
             rendered_rows: 17,
+            list_pending: false,
             view: None,
         }));
         assert_eq!(status()["access"], "headers");

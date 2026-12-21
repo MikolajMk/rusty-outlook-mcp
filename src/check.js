@@ -52,12 +52,13 @@ async function inspect(request, demo) {
     return true;
   };
   const outsideMail = el => shell(el) && !el.closest('[role=option],[data-testid*=preview i],[data-testid*=snippet i]');
-  const emptyResult = (folder = false) => [...(listRoot()?.querySelectorAll('[role=status],h2,h3,[data-testid=no-results],span') || [])]
+  const emptyResult = (folder = false) => [...(listRoot()?.querySelectorAll(
+    '[role=status],h2,h3,[data-testid=no-results],span,#MailList div,[role=listbox] :is(div,p)') || [])]
     .find(el => {
       if (el.childElementCount !== 0 || el.closest('[role=tree]') || !outsideMail(el)) return false;
-      const text = el.innerText.trim();
+      const text = el.innerText.trim().replace(/\s+/g,' ');
       return folder
-        ? /^(this folder is empty|nothing in here|no messages|ten folder jest pusty|brak wiadomości)[.!]?$/i.test(text)
+        ? /^(?:this folder (?:is empty|has no (?:messages|items))|nothing (?:in here|in this folder)|it['’]s empty (?:in )?here|(?:there are )?no (?:messages|items)(?: in this folder| to (?:show|display))?|ten folder jest pusty|brak wiadomości(?: w tym folderze)?|w tym folderze nie ma wiadomości)[.!]?$/i.test(text)
         : /^(no results( found)?|no matching messages|we (couldn.t|didn.t) find anything|brak wyników|nie znaleziono wyników)[.!]?$/i.test(text);
     });
   const results = () => /\/(?:mail|owa)\/(?:[^/]+\/)?search(?:\/|$)/i.test(location.pathname) ||
@@ -80,16 +81,27 @@ async function inspect(request, demo) {
   };
   const controls = selector => [...document.querySelectorAll(selector)].filter(el =>
     outsideMail(el) && !el.closest('[role=listbox],[role=menu],a[href],[role=link]'));
+  const selectionWord = /^(?:selected|wybrano|wybran[ay]|zaznaczon[ay])$/i;
   const folderText = el => {
     // Painted text owned by this row only. Never copy titles, account
     // headings, badges, child labels or text from a menu.
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let name = '';
+    let name = '', last = '';
     for (let node; (node = walker.nextNode()) && name.length <= 256;) {
       const container = node.parentElement;
       if (container.closest('[role=treeitem]') === el && visible(container) &&
-          !container.closest('button,a,[role=button],[role=img],[role=menu],[data-testid*=count i]'))
-        name += node.data.slice(0,257);
+          !container.closest('button,a,[role=button],[role=img],[role=menu],[data-testid*=count i]')) {
+        const part = node.data.slice(0,257);
+        if (part.trim()) last = part;
+        name += part;
+      }
+    }
+    // OWA appends a separate accessibility text node to the active row.
+    // Concatenation would turn "Inbox" into "Inboxselected" and change
+    // the path after every click. Preserve literal names and unselected rows.
+    if (folderSelected(el) && selectionWord.test(last.trim())) {
+      const prefix = name.slice(0,name.lastIndexOf(last)).trimEnd();
+      if (prefix) name = prefix;
     }
     return name.trim().replace(/\s+/g,' ');
   };
@@ -107,6 +119,11 @@ async function inspect(request, demo) {
     const name = withoutBadge((el.getAttribute('aria-label') || painted || '')
       .replace(/[\u00a0\u202f]/g,' ').trim().toLowerCase());
     if (name.length > 256) return '';
+    if (el.matches('[role=treeitem]') && folderSelected(el) && painted) {
+      const label = painted.toLowerCase();
+      if (name.startsWith(label) && selectionWord.test(name.slice(label.length).trim()))
+        return withoutBadge(label);
+    }
     const counted = /^(.+?)(?:[,\s•]+\d+|,\s*folder)$/.exec(name);
     if (counted && counted[1] === withoutBadge(painted.trim().toLowerCase())) return counted[1];
     // Alternate accessible counters, e.g. "Inbox, unread: 15". Require
@@ -159,7 +176,8 @@ async function inspect(request, demo) {
     if (el.hasAttribute('aria-label')) return 'unknown';
     const own = [...el.querySelectorAll('span,bdi,div')].filter(n =>
       !n.childElementCount && n.closest('[role=treeitem]') === el && visible(n) &&
-      !n.closest('button,a,[role=button],[role=img],[role=menu]') && n.innerText.trim());
+      !n.closest('button,a,[role=button],[role=img],[role=menu]') && n.innerText.trim() &&
+      !(folderSelected(el) && selectionWord.test(n.innerText.trim())));
     if (own.length !== 2 || !/^\d[\d,. ]{0,15}$/.test(own[1].innerText.trim())) return 'unknown';
     const label = own[0].innerText.trim().toLowerCase();
     return name === label + own[1].innerText.trim() ? builtinName(label) : 'unknown';
@@ -224,7 +242,8 @@ async function inspect(request, demo) {
     const view = currentView();
     const emptySearch = !list && view.search_active && !busy() && !!emptyResult();
     return {state:(list || emptySearch) && (hasSearch || hasFolders) ? 'mail_list' : 'unconfirmed',
-      search:hasSearch, folders:hasFolders, list, rendered_rows, view};
+      search:hasSearch, folders:hasFolders, list, rendered_rows, view,
+      list_pending:!!(list && !rendered_rows && (busy() || !emptyResult(!view.search_active)))};
   };
   if (action !== 'filter' && action !== 'list') delete globalThis.outlookFilter;
   if (action === 'status') return observe();
@@ -568,8 +587,10 @@ async function inspect(request, demo) {
     const change = !matches[0].selected || results();
     const before = change ? capture(rows()) : null;
     const oldEmpty = emptyResult(true);
+    const oldPath = location.pathname;
     if (change) saved.el.click();
     let candidate;
+    let issue = 'unstable_list';
     const confirmed = await wait(() => {
       const status = observe();
       const current = rows();
@@ -577,22 +598,35 @@ async function inspect(request, demo) {
       const now = tree();
       const destination = now.entries.find(entry => entry.selected && sameDestination(saved,entry));
       const marker = !current.length && emptyResult(true);
-      if (busy() || status.state !== 'mail_list' || status.view.search_active || folderRoute() ||
-          selected.length !== 1 || !destination || selected[0] !== destination.el ||
-          !now.unique(destination) || !samePath(saved,destination) ||
-          (current.length ? before && sameMail(before,current) : !marker || (change && marker === oldEmpty))) {
+      // Selecting a folder and proving that it is empty are separate
+      // operations. A changed route and sustained exact selection can
+      // confirm navigation alone. Never turn a bare zero into an empty list.
+      const waiting = !current.length && !marker && status.list_pending && change &&
+        location.pathname !== oldPath && /^\/(?:mail|owa)\/[^/]/i.test(location.pathname);
+      if (busy() || status.state !== 'mail_list') issue = 'loading';
+      else if (status.view.search_active || folderRoute()) issue = 'route';
+      else if (selected.length !== 1) issue = 'selection';
+      else if (!destination || selected[0] !== destination.el) issue = 'destination';
+      else if (!now.unique(destination)) issue = 'ambiguous';
+      else if (!samePath(saved,destination)) issue = 'path';
+      else if (current.length && before && sameMail(before,current)) issue = 'unchanged_rows';
+      else if (!current.length && !waiting && (!marker || (change && marker === oldEmpty))) issue = 'empty_unconfirmed';
+      else issue = null;
+      if (issue) {
         candidate = null;
         return null;
       }
-      if (candidate && same(candidate,current)) {
+      if (candidate && candidate.href === location.href && candidate.marker === marker &&
+          same(candidate.rows,current)) {
+        if (waiting && performance.now()-candidate.since < 750) return null;
         globalThis.outlookSelectedFolder = destination.el;
         const result = observe();
         return result.view.folder === 'custom' ? result : null;
       }
-      candidate = capture(current);
+      candidate = {rows:capture(current),href:location.href,marker,since:performance.now()};
       return null;
     });
-    return confirmed || fail('navigation_unconfirmed');
+    return confirmed || fail({folder_unconfirmed:issue || 'unstable_list'});
   }
   if (action === 'navigate') {
     clearHandles();

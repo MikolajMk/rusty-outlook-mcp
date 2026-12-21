@@ -94,6 +94,8 @@ pub struct Status {
     pub list: bool,
     #[serde(default)]
     pub rendered_rows: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub list_pending: bool,
     pub view: Option<View>,
 }
 
@@ -378,6 +380,20 @@ pub enum SnapshotChange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum FolderIssue {
+    Loading,
+    Route,
+    Selection,
+    Destination,
+    Ambiguous,
+    Path,
+    UnchangedRows,
+    EmptyUnconfirmed,
+    UnstableList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Failure {
     Closed,
     BrowserUnavailable,
@@ -400,6 +416,7 @@ pub enum Failure {
     SearchUnavailable,
     SearchUnconfirmed,
     NavigationUnconfirmed,
+    FolderUnconfirmed(FolderIssue),
     ReadingPaneUnconfirmed(PaneIssue),
     Busy,
     Cancelled,
@@ -434,7 +451,7 @@ impl Failure {
             Self::SearchUnconfirmed => {
                 "Search not verified. Check outlook_status before listing headers. The shared view may have changed."
             }
-            Self::NavigationUnconfirmed => {
+            Self::NavigationUnconfirmed | Self::FolderUnconfirmed(_) => {
                 "The requested Outlook view could not be verified. Check outlook_status. Previous message IDs are invalid."
             }
             Self::SearchUnavailable => {

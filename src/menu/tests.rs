@@ -21,6 +21,7 @@ fn mail() -> Status {
         folders: true,
         list: true,
         rendered_rows: 2,
+        list_pending: false,
         view: None,
     }
 }

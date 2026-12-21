@@ -47,7 +47,7 @@ fn catalog(mode: Mode) -> Vec<Tool> {
     let mut tools = vec![
         tool(
             "outlook_status",
-            "Get permissions and the latest observed view. search indicates a search box, view.search_active indicates results. Status may be cached. Use the list response for its exact counts.",
+            "Get permissions and the latest observed view. search indicates a search box, view.search_active indicates results. Status may be cached. list_pending means zero rows cannot prove an empty folder. Use the list response for its exact counts.",
             true,
             json!({}),
             &[],
@@ -155,6 +155,9 @@ impl ServerHandler for Outlook {
 
 fn error_payload(error: Failure) -> Value {
     match error {
+        Failure::FolderUnconfirmed(reason) => json!({
+            "code":"navigation_unconfirmed", "reason":reason, "detail":error.detail()
+        }),
         Failure::SnapshotChanged(reason) => json!({
             "code":"stale_id", "reason":reason, "detail":error.detail()
         }),
@@ -202,6 +205,12 @@ fn reading_pane_errors_preserve_the_code_and_only_expose_a_fixed_reason() {
         assert!(serde_json::from_value::<Failure>(wire(bad)).is_err());
     }
     assert_eq!(error_payload(Failure::StaleId)["code"], "stale_id");
+    let folder = serde_json::from_value(json!({"folder_unconfirmed":"path"})).unwrap();
+    assert_eq!(error_payload(folder)["code"], "navigation_unconfirmed");
+    assert_eq!(error_payload(folder)["reason"], "path");
+    assert!(
+        serde_json::from_value::<Failure>(json!({"folder_unconfirmed":"private folder"})).is_err()
+    );
     let change = serde_json::from_value(json!({"snapshot_changed":"body_content"})).unwrap();
     assert_eq!(error_payload(change)["code"], "stale_id");
     assert_eq!(error_payload(change)["reason"], "body_content");

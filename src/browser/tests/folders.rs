@@ -209,7 +209,7 @@ fn replacing_a_parent_or_renaming_during_navigation_invalidates_the_destination(
     );
     assert_eq!(
         b.folder_operation(&req, || Ok(())),
-        Err(Failure::NavigationUnconfirmed)
+        Err(Failure::FolderUnconfirmed(FolderIssue::Path))
     );
 }
 
@@ -368,4 +368,151 @@ fn unkeyed_rule_destinations_remain_bound_to_the_original_account_and_nodes() {
         Err(Failure::StaleFolder)
     );
     assert_eq!(list(&mut b, 0)["rendered_folders"], 0);
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn only_the_selected_rows_separate_accessibility_suffix_is_decoration() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    consistency::app(
+        &mut b,
+        r#"{
+        go(folders[0],tabs[0]);
+        folders[0].insertAdjacentHTML('beforeend','<span>selected</span>');
+        folders[3].innerHTML='<span>Project North</span><span>selected</span>';
+        folders[5].textContent='selected';
+    }"#,
+    );
+    let st = b.status().unwrap();
+    assert!(st.view.unwrap().matches(Destination::Focused));
+    let p = list(&mut b, 0);
+    assert_eq!(p["folders"][0]["path"], json!(["Project Northselected"]));
+    assert_eq!(p["folders"][2]["path"], json!(["selected"]));
+    for label in ["Inboxselected", "Inbox selected", "Inbox, selected later"] {
+        consistency::app(&mut b, &format!("folders[0].textContent='{label}'"));
+        assert_ne!(b.status().unwrap().view.unwrap().folder, Folder::Inbox);
+    }
+    consistency::app(
+        &mut b,
+        r#"{
+        folders[0].innerHTML='<span>Inbox</span><span>27</span><span>selected</span>';
+    }"#,
+    );
+    assert!(
+        b.status()
+            .unwrap()
+            .view
+            .unwrap()
+            .matches(Destination::Focused)
+    );
+    consistency::app(
+        &mut b,
+        r#"{
+        folders[0].innerHTML='<span>Odebrane</span><span>wybrano</span>';
+        folders[0].setAttribute('aria-label','Odebranewybrano');
+    }"#,
+    );
+    assert!(
+        b.status()
+            .unwrap()
+            .view
+            .unwrap()
+            .matches(Destination::Focused)
+    );
+    consistency::app(&mut b, "folders[0].setAttribute('aria-label','Archive')");
+    assert!(
+        !b.status()
+            .unwrap()
+            .view
+            .unwrap()
+            .matches(Destination::Inbox)
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn changing_the_marked_row_keeps_keyless_custom_paths_and_builtins_distinct() {
+    let mut b = routed::mailbox();
+    consistency::app(
+        &mut b,
+        r#"{
+        const tree=document.querySelector('[role=tree]');
+        tree.insertAdjacentHTML('afterbegin','<div role="treeitem" aria-expanded="true" aria-level="1">Private account</div>');
+        for(const row of folders) {
+            row.setAttribute('aria-level',Number(row.getAttribute('aria-level')||1)+1);
+            row.removeAttribute('data-folderid');
+        }
+        const mark=(index,path)=>{
+            document.querySelector('.selected-hint')?.remove();
+            folders[index].insertAdjacentHTML('beforeend','<span class="selected-hint">selected</span>');
+            history.replaceState(null,'',path);
+        };
+        mark(0,'/mail/');
+        folders[6].addEventListener('click',()=>mark(6,'/mail/0/private-destination/'));
+        folders[1].addEventListener('click',()=>mark(1,'/mail/0/sentitems/'));
+        folders[2].addEventListener('click',()=>mark(2,'/mail/0/archive/'));
+    }"#,
+    );
+    assert!(
+        b.status()
+            .unwrap()
+            .view
+            .unwrap()
+            .matches(Destination::Inbox)
+    );
+    let folders = list(&mut b, 0);
+    assert_eq!(folders["rendered_folders"], 4);
+    let req = folder(&folders["folders"][3]["folder_id"]);
+    let (_, status) = b.folder_operation(&req, || Ok(())).unwrap();
+    assert_eq!(status.view.unwrap().folder, Folder::Custom);
+    let selected = list(&mut b, 0);
+    assert_eq!(selected["folders"][3]["selected"], true);
+    assert_eq!(
+        selected["folders"][3]["path"],
+        folders["folders"][3]["path"]
+    );
+    assert_eq!(
+        b.headers("list", 1, None).unwrap()["headers"][0]["subject"],
+        "Southern pipeline"
+    );
+    for (index, target) in [(1, Destination::Sent), (2, Destination::Archive)] {
+        consistency::app(&mut b, &format!("folders[{index}].click()"));
+        assert!(b.status().unwrap().view.unwrap().matches(target));
+        assert_eq!(list(&mut b, 0)["rendered_folders"], 4);
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_verified_folder_with_no_rows_is_not_proof_of_an_empty_list() {
+    let mut b = routed::mailbox();
+    consistency::app(
+        &mut b,
+        r#"{
+        folders[3].addEventListener('click',()=>{
+            history.replaceState(null,'','/mail/0/private-destination/');
+            list.innerHTML='<div>Loading</div>';
+        });
+    }"#,
+    );
+    let req = folder(&list(&mut b, 0)["folders"][0]["folder_id"]);
+    let (page, status) = b.folder_operation(&req, || Ok(())).unwrap();
+    assert_eq!(status.view.unwrap().folder, Folder::Custom);
+    assert_eq!(page["list_pending"], true);
+    assert!(!page.to_string().contains("private-destination"));
+    assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
+    for label in [
+        "There are no messages in this folder.",
+        "Nothing in this folder",
+        "Brak wiadomości w tym folderze",
+    ] {
+        consistency::app(&mut b, &format!("list.innerHTML='<div>{label}</div>'"));
+        assert!(!b.status().unwrap().list_pending);
+        assert_eq!(b.headers("list", 1, None).unwrap()["returned_rows"], 0);
+    }
+    consistency::app(
+        &mut b,
+        "list.innerHTML='<div data-testid=preview>No messages</div>'",
+    );
+    assert_eq!(b.headers("list", 1, None), Err(Failure::MailNotReady));
 }
