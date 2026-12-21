@@ -182,7 +182,7 @@ When Outlook omits individual message keys, the server can offer headers from a 
 
 To read another reply in the same open conversation, call `outlook_list_visible` again and pass the new row ID to `outlook_read`. If the original group is still verifiable, the result contains fresh headers and IDs with `opened: false`. Select the requested reply by its header. This also works after a previous read consumed all choices. No additional click is needed.
 
-The server can recheck one continuously observed group for up to 15 minutes from its initial verification. Each ID still lasts at most two minutes. This does not change the Full Access idle timeout. If Outlook replaces a message, the server can return `reading_pane_unconfirmed` with `reason: "conversation_refresh_required"`. Do not retry automatically. With the user's approval, return to the original folder or start the search again from Inbox, then verify the target headers again.
+Outlook can also show just one message without a message key. A fresh row ID can read it again while the same verified body remains unchanged. The server can recheck one continuously observed pane for up to 15 minutes from its initial verification. Each ID still lasts at most two minutes. This does not change the Full Access idle timeout. If Outlook replaces a message, the server can return `reading_pane_unconfirmed` with `reason: "conversation_refresh_required"`. Do not retry automatically. With the user's approval, return to the original folder or start the search again from Inbox, then verify the target headers again.
 
 To try this offline, search for `Jules Fixture` in the demo. Select the reply at 11:20. The expected text is “Revised draft”.
 

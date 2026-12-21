@@ -454,8 +454,9 @@ async function inspect(request, demo) {
   const selected = row => row.getAttribute('aria-selected') === 'true';
   const threadScope = row => JSON.stringify([location.href, folderContext(), currentView(),
     search()?.value, key(row), header(row)]);
-  // This evidence can only authorize another set of headers. It is never a
-  // message handle. A matching URL or selected row alone is insufficient.
+  // A fresh row ID is always required. The observer can corroborate the
+  // same single body or another header selection for the same group.
+  // A matching URL or selected row alone is insufficient.
   const currentThread = () => {
     const thread = globalThis.outlookThread;
     if (!thread) return;
@@ -1076,7 +1077,8 @@ async function inspect(request, demo) {
   const opening = !selected(item.row);
   if (opening) globalThis.outlookThread?.stop();
   const resumed = !opening && !item.choice ? currentThread() : undefined;
-  const knownGroups = globalThis.outlookGroups ??= new WeakMap();
+  const single = resumed?.members.size === 1;
+  const knownPanes = globalThis.outlookKnownPanes ??= new WeakMap();
   const refreshRequired = () => {
     resumed?.stop();
     return fail({reading_pane_unconfirmed:'conversation_refresh_required'});
@@ -1435,7 +1437,7 @@ async function inspect(request, demo) {
   const watchPane = (root, replies, fields, threadRow) => {
     let active = true;
     const scope = threadRow && threadScope(threadRow);
-    // The longer observer remembers one verified group, never its text.
+    // The longer observer remembers one verified pane, never its text.
     // Issued choices always have their own stricter two-minute observer.
     const lifetime = scope ? 900000 : 120000;
     const stop = reason => {
@@ -1455,7 +1457,8 @@ async function inspect(request, demo) {
         handles.clear();
       }
     };
-    const leave = () => stop('route');
+    const openedAt = location.href;
+    const leave = () => { if (location.href !== openedAt) stop('route'); };
     const marker = [bodySelector,replyBoundary,conversationBoundary,headerMarkers,headingSelector,
       contactSelector,'[aria-expanded]','time',articleSelector].join(',');
     const decoration = el => el instanceof HTMLButtonElement && !el.matches(marker) &&
@@ -1501,7 +1504,10 @@ async function inspect(request, demo) {
     const path = new WeakSet();
     const removed = records => records.some(r => [...r.removedNodes].some(el => path.has(el)));
     const ancestors = new MutationObserver(records => { if (removed(records)) stop('pane'); });
-    for (let el = root; el.parentNode; el = el.parentNode) {
+    // Without a named pane, watch the verified single body and protect
+    // its ancestor chain without observing the entire mailbox document.
+    const watched = root === document ? replies[0].body : root;
+    for (let el = watched; el.parentNode; el = el.parentNode) {
       path.add(el);
       ancestors.observe(el.parentNode, {childList:true});
     }
@@ -1509,12 +1515,12 @@ async function inspect(request, demo) {
     const members = new Map(replies.map((c, i) => [c.body, {owner:c.owner, fields:fields[i]}]));
     const guard = {root, stop, members, scope, created:performance.now(), valid:() => {
       if (active && performance.now() - guard.created >= lifetime) stop('expired');
-      if (active && (!root.isConnected || removed(ancestors.takeRecords()))) stop('pane');
+      if (active && (!watched.isConnected || removed(ancestors.takeRecords()))) stop('pane');
       const reason = active && changed(observer.takeRecords());
       if (reason) stop(reason);
       return active;
     }};
-    observer.observe(root, {attributes:true, attributeOldValue:true, characterData:true, childList:true, subtree:true});
+    observer.observe(watched, {attributes:true, attributeOldValue:true, characterData:true, childList:true, subtree:true});
     if (scope) {
       globalThis.navigation?.addEventListener('currententrychange', leave);
       observer.observe(threadRow, {attributes:true, attributeOldValue:true,
@@ -1522,6 +1528,25 @@ async function inspect(request, demo) {
     }
     return guard;
   };
+
+  const rememberPane = (root, replies, fields, row) => {
+    const thread = watchPane(root, replies, fields, row);
+    globalThis.outlookThread = thread;
+    knownPanes.set(row, item.convid);
+    for (const {body} of replies) knownPanes.set(body, item.convid);
+    // Preserve a previously confirmed search only across this exact
+    // transition. The search operation rechecks the input and rows.
+    const before = new URL(item.path);
+    const sameResults = item.path === location.href ||
+      (conversationRoute().routeMatches && before.search === location.search &&
+       before.hash === location.hash &&
+       before.pathname.replace(/\/$/,'') === location.pathname.replace(/\/id\/[^/]+\/?$/i,''));
+    if (currentView().search_active && sameResults && previousSearch?.path === item.path &&
+        previousSearch.context === folderContext() && previousSearch.input === search() &&
+        previousSearch.query === previousSearch.input.value)
+      thread.verifiedSearch = {...previousSearch, path:location.href};
+  };
+  const singleKeys = c => [c.itemid, c.messageid, c.convid];
 
   let reason = 'missing_body';
   let sawGroup = false;
@@ -1561,15 +1586,15 @@ async function inspect(request, demo) {
       return pending('binding_mismatch');
 
     const choice = item.choice;
-    // A formerly grouped body cannot become a direct read just because
-    // its siblings disappeared or the selected list row was remounted.
+    // Losing the observer cannot turn a changed pane into a direct read,
+    // even if siblings disappear or the selected row is remounted.
     if (!opening && !choice && !resumed && !item.itemid && item.convid &&
-        (knownGroups.get(row) === item.convid || candidates.some(c => knownGroups.get(c.body) === item.convid)))
+        (knownPanes.get(row) === item.convid || candidates.some(c => knownPanes.get(c.body) === item.convid)))
       return refreshRequired();
     const unkeyed = !!pinned || (!choice && !item.itemid && candidates.length > 1 &&
       candidates.every(c => !c.itemid && !c.messageid));
-    if (resumed && (!unkeyed || root !== resumed.root || resumed.members.size !== candidates.length))
-      return refreshRequired();
+    if (resumed && (root !== resumed.root || resumed.members.size !== candidates.length ||
+        (!single && !unkeyed))) return refreshRequired();
     if (unkeyed && !opening && !pinned && !resumed) return refreshRequired();
     if (unkeyed && root === document) return conflict('missing_pane');
     if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return expired('membership');
@@ -1578,7 +1603,7 @@ async function inspect(request, demo) {
     if (verified && candidates.some(c => {
       const expected = verified.members.get(c.body);
       return expected?.owner !== c.owner ||
-        JSON.stringify(unkeyedHeader(c)) !== JSON.stringify(expected.fields);
+        JSON.stringify(single ? singleKeys(c) : unkeyedHeader(c)) !== JSON.stringify(expected.fields);
     })) return resumed ? refreshRequired() : expired('reply_header');
     const wantsItem = !!(choice || item.itemid);
     const matches = candidates.filter(c => {
@@ -1626,23 +1651,7 @@ async function inspect(request, demo) {
         const guard = candidate.guard;
         if (guard) {
           globalThis.outlookGuard = guard;
-          knownGroups.set(row, item.convid);
-          for (const {body} of replies) knownGroups.set(body, item.convid);
-          if (opening) {
-            const thread = watchPane(root, replies, fields, row);
-            globalThis.outlookThread = thread;
-            // Preserve a previously confirmed search only across this exact
-            // transition. The search operation rechecks the input and rows.
-            const before = new URL(item.path);
-            const sameResults = item.path === location.href ||
-              (conversationRoute().routeMatches && before.search === location.search &&
-               before.hash === location.hash &&
-               before.pathname.replace(/\/$/,'') === location.pathname.replace(/\/id\/[^/]+\/?$/i,''));
-            if (view.search_active && sameResults && previousSearch?.path === item.path &&
-                previousSearch.context === context && previousSearch.input === search() &&
-                previousSearch.query === previousSearch.input.value)
-              thread.verifiedSearch = {...previousSearch, path:location.href};
-          }
+          if (opening) rememberPane(root, replies, fields, row);
         }
         const choices = replies.map(({itemid, messageid, owner, body}, i) => {
           const ref = batch + '-' + i;
@@ -1693,18 +1702,28 @@ async function inspect(request, demo) {
     const previous = stale.get(body);
     if (previous !== undefined && (!bound || !previous || !visitTextNodes(body, node => !previous.has(node))))
       return pending('stale_body');
-    if (needsBinding && !bound) return pending('identity_unconfirmed');
+    if (needsBinding && !bound && !single) return pending('identity_unconfirmed');
     const text = plain(body, max_chars + 513, request.include_links === true);
     if (!text) return pending('empty_body');
     if (candidate?.row === row && candidate.body === body && candidate.text === text &&
+        candidate.root === root && candidate.path === location.href && candidate.owner === owner &&
         candidate.itemid === itemid && candidate.messageid === messageid && candidate.convid === convid) {
+      // A conversation can initially paint only one reply. Give its siblings
+      // time to appear before committing to a single unkeyed message.
+      if (!bound && !needsBinding && item.convid) {
+        if (performance.now() - candidate.since < 350) return null;
+        const {route, routeMatches} = conversationRoute();
+        candidate = undefined;
+        if ((!route || routeMatches) && (root !== document || routeMatches))
+          rememberPane(root, [chosen], [singleKeys(chosen)], row);
+      }
       stale.delete(body);
       const points = Array.from(text);
       return {text:points.slice(0, max_chars + 512).join(''), truncated:points.length > max_chars + 512,
               opened:opening, scope:'selected_message'};
     }
     reason = 'unstable_body';
-    candidate = {row, body, text, itemid, messageid, convid};
+    candidate = {row, body, text, itemid, messageid, convid, owner, root, path:location.href, since:performance.now()};
     return null;
   };
   try {

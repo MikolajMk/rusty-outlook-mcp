@@ -1383,3 +1383,115 @@ fn a_route_change_cannot_restore_an_old_conversation_by_returning_to_the_same_ur
     );
     app(&mut b, "if(clicks!==1)throw Error('unexpected click')");
 }
+
+fn single_search_result(b: &mut Browser, late_siblings: bool) -> Request {
+    let request = sender_result(b, ReplyLayout::Unkeyed);
+    app(b, INTERACTIVE);
+    app(
+        b,
+        &format!(
+            r#"
+        document.documentElement.lang = 'en-US';
+        list.firstChild.addEventListener('click', event => {{
+            const row = event.currentTarget;
+            const root = pane.firstChild;
+            history.replaceState(null, '', '/mail/0/search/fixture/id/' + encodeURIComponent(row.dataset.convid));
+            interactive(root);
+            const replies = [...root.children];
+            root.replaceChildren(replies[1]);
+            root.querySelector('[role=document]').insertAdjacentHTML('afterbegin',
+                '<a href="https://build.example.test/job?buildId=1234567">Pipeline</a> ');
+            if ({late_siblings}) setTimeout(() => root.append(replies[0], replies[2]), 180);
+        }});
+    "#
+        ),
+    );
+    request
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeat_single_search_result_rechecks_the_same_message_without_an_outlook_key() {
+    let mut b = routed::mailbox();
+    let req = single_search_result(&mut b, false);
+    let initial = full(&mut b, req.clone()).unwrap();
+    assert_eq!(initial["message"]["opened"], true);
+    assert_eq!(
+        initial["message"]["text"],
+        "Pipeline (https://build.example.test/job?buildId=1234567) Revised draft"
+    );
+    assert_eq!(full(&mut b, req), Err(Failure::StaleId));
+    let page = full(
+        &mut b,
+        Request::List {
+            limit: 10,
+            query: Some("Design notes".into()),
+        },
+    )
+    .unwrap();
+    let new = read(&page, 0);
+    let again = full(&mut b, new.clone()).unwrap();
+    assert_eq!(again["message"]["opened"], false);
+    assert_eq!(again["message"]["text"], initial["message"]["text"]);
+    assert_eq!(full(&mut b, new), Err(Failure::StaleId));
+    app(&mut b, "if(clicks!==1)throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_single_body_during_loading_is_not_the_final_reply_selection() {
+    let mut b = routed::mailbox();
+    let req = single_search_result(&mut b, true);
+    let choices = full(&mut b, req).unwrap();
+    let answer = full(&mut b, by_time(&choices, "30")).unwrap();
+    assert_eq!(answer["message"]["text"], "Final draft");
+    app(&mut b, "if(clicks!==1)throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn single_message_reread_refuses_swaps_edits_and_an_unverified_pane() {
+    let mut b = Browser::start(Mode::Demo, true).unwrap();
+    for change in [
+        "body.replaceWith(body.cloneNode(true))",
+        "body.firstChild.data='changed'",
+        "body.querySelector('a').href='https://substitute.invalid/'",
+        "body.after(body.cloneNode(true))",
+        "body.dataset.convid=row.dataset.convid;body.textContent='Other message'",
+        "row.querySelector('.TtcXM').textContent='Different'",
+        "pane.remove();document.body.append(pane)",
+    ] {
+        app(
+            &mut b,
+            r#"{
+          render('');pane.id='ReadingPaneContainerId';pane.replaceChildren();
+          const row=list.firstChild, open=row.onclick;
+          row.onclick=()=>{
+            open();
+            const body=pane.firstChild;
+            body.removeAttribute('data-convid');
+            body.innerHTML='Single message <a href="https://build.example.test/job">Pipeline</a>';
+          };
+        }"#,
+        );
+        let req = first(&mut b);
+        assert!(
+            full(&mut b, req).unwrap()["message"]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("Single message")
+        );
+        app(
+            &mut b,
+            &format!("{{const body=pane.firstChild,row=list.firstChild;{change};}}"),
+        );
+        let req = first(&mut b);
+        assert_eq!(
+            full(&mut b, req),
+            Err(Failure::ReadingPaneUnconfirmed(
+                PaneIssue::ConversationRefreshRequired
+            )),
+            "{change}"
+        );
+    }
+}
