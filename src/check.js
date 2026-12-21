@@ -265,6 +265,7 @@ async function inspect(request, demo) {
     delete globalThis.outlookRevoked;
     handles.clear();
   };
+  if (['navigate','open_folder','expand_folder'].includes(action)) globalThis.outlookThread?.stop();
   // Read only painted text. A confirmed body under Full Access can also
   // include the destination of a visible, labelled HTTP(S) anchor. Never
   // click a link, load its target or copy other attributes or HTML.
@@ -450,6 +451,24 @@ async function inspect(request, demo) {
       date: plain(date, 612), date_time: timestamp(date)
     };
   };
+  const selected = row => row.getAttribute('aria-selected') === 'true';
+  const threadScope = row => JSON.stringify([location.href, folderContext(), currentView(),
+    search()?.value, key(row), header(row)]);
+  // This evidence can only authorize another set of headers. It is never a
+  // message handle. A matching URL or selected row alone is insufficient.
+  const currentThread = () => {
+    const thread = globalThis.outlookThread;
+    if (!thread) return;
+    const list = rows();
+    const active = list.filter(selected);
+    if (thread.valid() && active.length === 1 && !busy()) {
+      const expected = key(active[0]);
+      if (expected && list.filter(row => key(row) === expected).length === 1 &&
+          thread.scope === threadScope(active[0])) return thread;
+    }
+    thread.stop();
+  };
+  if (action === 'list' || action === 'filter') currentThread();
   const snapshot = (items, rendered_rows = items.length, sort = true) => {
     clearHandles();
     const dated = items.map(row => ({row, time:timestamp(dateField(row))}));
@@ -758,7 +777,7 @@ async function inspect(request, demo) {
     clearHandles();
     const invalid = () => fail(resolving ? 'stale_reference' : prior ? 'stale_cursor' : 'mail_not_ready');
     const view = currentView();
-    const verified = globalThis.outlookSearch;
+    const verified = globalThis.outlookSearch ?? currentThread()?.verifiedSearch;
     const context = () => JSON.stringify([location.href,currentView(),folderContext(),search()?.value]);
     const start = context();
     const sameView = () => start === context() && (!view.search_active ||
@@ -959,7 +978,7 @@ async function inspect(request, demo) {
         input.disabled || input.readOnly) return fail('search_unavailable');
     // A user may have typed unsent text or the previous query may have timed out.
     // Reuse a view only when this isolated world confirmed that exact search.
-    const previous = globalThis.outlookSearch;
+    const previous = globalThis.outlookSearch ?? currentThread()?.verifiedSearch;
     globalThis.outlookSearch = undefined;
     const initial = rows();
     // Repeated verified searches can survive virtualization. Never apply
@@ -976,6 +995,7 @@ async function inspect(request, demo) {
       globalThis.outlookSearch = {...previous,rows:capture(initial)};
       return snapshot(initial);
     }
+    globalThis.outlookThread?.stop();
     dropPositions();
     input.focus();
     if (document.activeElement !== input || !shell(input)) return fail('search_unavailable');
@@ -1022,7 +1042,6 @@ async function inspect(request, demo) {
   const expired = reason => fail({snapshot_changed:reason});
   if (!item) return revoked?.ids.has(id) ? expired(revoked.reason) : fail('stale_id');
   const pinned = item.choice?.guard;
-  const selected = row => row.getAttribute('aria-selected') === 'true';
   const matchesKey = row => convKey(row) === item.convid && itemKey(row) === item.itemid;
   const matchesHeader = row => JSON.stringify(header(row)) === JSON.stringify(item.fields);
   const invalidation = () => {
@@ -1052,8 +1071,16 @@ async function inspect(request, demo) {
   // until the second stable sample has been read.
   handles.clear();
   folderHandles.clear();
+  const previousSearch = globalThis.outlookSearch;
   globalThis.outlookSearch = undefined;
   const opening = !selected(item.row);
+  if (opening) globalThis.outlookThread?.stop();
+  const resumed = !opening && !item.choice ? currentThread() : undefined;
+  const knownGroups = globalThis.outlookGroups ??= new WeakMap();
+  const refreshRequired = () => {
+    resumed?.stop();
+    return fail({reading_pane_unconfirmed:'conversation_refresh_required'});
+  };
   const excluded = '[contenteditable=true],[role=dialog],[role=listbox],[role=option],form,' + quotes;
   const paneRoots = () => [...document.querySelectorAll(readingPane)]
     .filter(el => !el.closest(bodySelector + ',' + excluded) && !el.parentElement?.closest(readingPane));
@@ -1248,10 +1275,10 @@ async function inspect(request, demo) {
     item.row.click();
   }
   // A URL or a pane key identifies the thread only. For layouts with no
-  // reply keys, expose choices only for a newly opened, verified thread.
+  // reply keys, require a verified open or continuous evidence from one.
   // Never downgrade a partial set of keys or a previously keyed choice.
   const bindUnkeyed = (root, candidates) => {
-    if ((!opening && !pinned) || !item.convid || item.itemid ||
+    if ((!opening && !pinned && !resumed) || !item.convid || item.itemid ||
         candidates.length < 2 || candidates.length > 10 || busy() ||
         candidates.some(c => c.itemid || c.messageid || stale.has(c.body) ||
           !c.body.matches(bodyLabel + ',[data-testid=message-body]'))) return false;
@@ -1405,8 +1432,12 @@ async function inspect(request, demo) {
 
   // Bind to the exact DOM objects. Even a transient replacement followed
   // by restoration of the original text or nodes invalidates a choice.
-  const watchPane = (root, replies, fields) => {
+  const watchPane = (root, replies, fields, threadRow) => {
     let active = true;
+    const scope = threadRow && threadScope(threadRow);
+    // The longer observer remembers one verified group, never its text.
+    // Issued choices always have their own stricter two-minute observer.
+    const lifetime = scope ? 900000 : 120000;
     const stop = reason => {
       if (!active) return;
       active = false;
@@ -1414,22 +1445,37 @@ async function inspect(request, demo) {
       observer.disconnect();
       ancestors.disconnect();
       clearTimeout(timer);
+      if (scope) {
+        globalThis.navigation?.removeEventListener('currententrychange', leave);
+        if (globalThis.outlookThread === guard) delete globalThis.outlookThread;
+      }
       if (globalThis.outlookGuard === guard) {
         delete globalThis.outlookGuard;
         if (reason && handles.size) globalThis.outlookRevoked = {ids:new Set(handles.keys()),reason};
         handles.clear();
       }
     };
+    const leave = () => stop('route');
     const marker = [bodySelector,replyBoundary,conversationBoundary,headerMarkers,headingSelector,
       contactSelector,'[aria-expanded]','time',articleSelector].join(',');
     const decoration = el => el instanceof HTMLButtonElement && !el.matches(marker) &&
       !el.querySelector(marker) && !replies.some(c => el.contains(c.body));
     const changed = records => {
       for (const r of records) {
+        if (r.target === threadRow) {
+          if (r.target.getAttribute(r.attributeName) !== r.oldValue) return 'selection';
+          continue;
+        }
         // A body edit, even an edit undone before the next microtask,
         // always retires the whole set. No message text is cached here.
-        if (replies.some(c => c.body.contains(r.target)))
+        if (replies.some(c => c.body.contains(r.target))) {
+          // A loading or focus annotation still burns all issued IDs.
+          // Only a new request can recheck the complete group afterwards.
+          if (scope && r.type === 'attributes' &&
+              ['data-loaded','data-is-focus-visible','aria-description','aria-describedby','tabindex'].includes(r.attributeName))
+            continue;
           return r.type === 'attributes' ? 'body_attribute' : 'body_content';
+        }
         if (r.type === 'attributes') {
           if (['aria-description','aria-describedby','tabindex','data-is-focus-visible'].includes(r.attributeName)) continue;
           if (r.attributeName === 'class' && !r.target.matches('.qq2gS,.TtcXM') &&
@@ -1459,15 +1505,21 @@ async function inspect(request, demo) {
       path.add(el);
       ancestors.observe(el.parentNode, {childList:true});
     }
-    const timer = setTimeout(() => stop('expired'), 120000);
+    const timer = setTimeout(() => stop('expired'), lifetime);
     const members = new Map(replies.map((c, i) => [c.body, {owner:c.owner, fields:fields[i]}]));
-    const guard = {root, stop, members, valid:() => {
+    const guard = {root, stop, members, scope, created:performance.now(), valid:() => {
+      if (active && performance.now() - guard.created >= lifetime) stop('expired');
       if (active && (!root.isConnected || removed(ancestors.takeRecords()))) stop('pane');
       const reason = active && changed(observer.takeRecords());
       if (reason) stop(reason);
       return active;
     }};
     observer.observe(root, {attributes:true, attributeOldValue:true, characterData:true, childList:true, subtree:true});
+    if (scope) {
+      globalThis.navigation?.addEventListener('currententrychange', leave);
+      observer.observe(threadRow, {attributes:true, attributeOldValue:true,
+        attributeFilter:['aria-selected', ...convAttrs, ...itemAttrs]});
+    }
     return guard;
   };
 
@@ -1481,6 +1533,7 @@ async function inspect(request, demo) {
     return null;
   };
   const sample = () => {
+    if (resumed && currentThread() !== resumed) return refreshRequired();
     if (pinned) {
       const issue = invalidation();
       if (issue) return expired(issue);
@@ -1508,16 +1561,25 @@ async function inspect(request, demo) {
       return pending('binding_mismatch');
 
     const choice = item.choice;
+    // A formerly grouped body cannot become a direct read just because
+    // its siblings disappeared or the selected list row was remounted.
+    if (!opening && !choice && !resumed && !item.itemid && item.convid &&
+        (knownGroups.get(row) === item.convid || candidates.some(c => knownGroups.get(c.body) === item.convid)))
+      return refreshRequired();
     const unkeyed = !!pinned || (!choice && !item.itemid && candidates.length > 1 &&
       candidates.every(c => !c.itemid && !c.messageid));
+    if (resumed && (!unkeyed || root !== resumed.root || resumed.members.size !== candidates.length))
+      return refreshRequired();
+    if (unkeyed && !opening && !pinned && !resumed) return refreshRequired();
     if (unkeyed && root === document) return conflict('missing_pane');
     if (pinned && (root !== pinned.root || pinned.members.size !== candidates.length)) return expired('membership');
     if (unkeyed && !bindUnkeyed(root, candidates)) return conflict('missing_reply_key');
-    if (pinned && candidates.some(c => {
-      const expected = pinned.members.get(c.body);
+    const verified = pinned || resumed;
+    if (verified && candidates.some(c => {
+      const expected = verified.members.get(c.body);
       return expected?.owner !== c.owner ||
         JSON.stringify(unkeyedHeader(c)) !== JSON.stringify(expected.fields);
-    })) return expired('reply_header');
+    })) return resumed ? refreshRequired() : expired('reply_header');
     const wantsItem = !!(choice || item.itemid);
     const matches = candidates.filter(c => {
       if (pinned) return c.owner === choice.owner && c.body === choice.body;
@@ -1562,14 +1624,34 @@ async function inspect(request, demo) {
         if (unkeyed && performance.now() - candidate.since < 350) return null;
         const view = currentView(), context = folderContext(), created = performance.now();
         const guard = candidate.guard;
-        if (guard) globalThis.outlookGuard = guard;
+        if (guard) {
+          globalThis.outlookGuard = guard;
+          knownGroups.set(row, item.convid);
+          for (const {body} of replies) knownGroups.set(body, item.convid);
+          if (opening) {
+            const thread = watchPane(root, replies, fields, row);
+            globalThis.outlookThread = thread;
+            // Preserve a previously confirmed search only across this exact
+            // transition. The search operation rechecks the input and rows.
+            const before = new URL(item.path);
+            const sameResults = item.path === location.href ||
+              (conversationRoute().routeMatches && before.search === location.search &&
+               before.hash === location.hash &&
+               before.pathname.replace(/\/$/,'') === location.pathname.replace(/\/id\/[^/]+\/?$/i,''));
+            if (view.search_active && sameResults && previousSearch?.path === item.path &&
+                previousSearch.context === context && previousSearch.input === search() &&
+                previousSearch.query === previousSearch.input.value)
+              thread.verifiedSearch = {...previousSearch, path:location.href};
+          }
+        }
         const choices = replies.map(({itemid, messageid, owner, body}, i) => {
           const ref = batch + '-' + i;
           handles.set(ref, {...item, row, view, context, path:location.href, created,
             choice:{itemid, messageid, owner, body, guard, fields:fields[i]}});
           return {id:ref, ...fields[i]};
         });
-        return {choices, snapshot_bound:!!guard, more_rendered:candidates.length > choices.length, opened:opening};
+        return {choices, snapshot_bound:!!guard, revalidated:!!resumed,
+          more_rendered:candidates.length > choices.length, opened:opening};
       }
       reason = 'unstable_body';
       candidate?.guard?.stop();

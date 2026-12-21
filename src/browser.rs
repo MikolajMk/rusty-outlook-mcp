@@ -221,6 +221,8 @@ impl Header {
 struct MessageChoices {
     choices: Vec<Header>,
     snapshot_bound: bool,
+    #[serde(default)]
+    revalidated: bool,
     more_rendered: bool,
     opened: bool,
 }
@@ -229,7 +231,8 @@ impl MessageChoices {
     fn response(mut self, batch: &str, disclosure: Disclosure) -> Result<Value> {
         if !(2..=10).contains(&self.choices.len())
             || (self.more_rendered && self.choices.len() != 10)
-            || (self.snapshot_bound && (!self.opened || self.more_rendered))
+            || (self.revalidated && !self.snapshot_bound)
+            || (self.snapshot_bound && (self.opened == self.revalidated || self.more_rendered))
         {
             return Err(Failure::InvalidResponse);
         }
@@ -385,6 +388,7 @@ pub struct PaneConflict {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PaneIssue {
+    ConversationRefreshRequired,
     RowChanged,
     SelectionUnconfirmed,
     MissingBody,
@@ -507,6 +511,9 @@ impl Failure {
             }
             Self::SearchUnavailable => {
                 "Search unavailable in this view. Check outlook_status before listing headers."
+            }
+            Self::ReadingPaneUnconfirmed(PaneIssue::ConversationRefreshRequired) => {
+                "The open conversation can no longer be verified. No text was released. Do not retry automatically. With user approval, return to the folder or repeat the search from Inbox and select the conversation again."
             }
             Self::ReadingPaneUnconfirmed(_) => {
                 "The reading pane could not be matched. The mail may have been marked as read. Do not retry automatically."
@@ -891,7 +898,7 @@ impl Browser {
                         // Discard inaccessible choices without losing the
                         // previous-body tracking used to prevent stale reads.
                         let cleared = self.evaluate(
-                            "function(){globalThis.outlookGuard?.stop();globalThis.outlookHandles?.clear();return true;}",
+                            "function(){globalThis.outlookGuard?.stop();globalThis.outlookThread?.stop();globalThis.outlookHandles?.clear();return true;}",
                             Value::Null,
                         );
                         if cleared != Ok(Value::Bool(true)) {

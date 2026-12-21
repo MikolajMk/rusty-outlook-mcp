@@ -145,8 +145,11 @@ impl Browser {
                     clearTimeout(globalThis.outlookPositions?.timer);
                     delete globalThis.outlookPositions;
                     delete globalThis.outlookDemoRefs;
+                    globalThis.outlookThread?.stop();
+                    globalThis.outlookGuard?.stop();
+                    delete globalThis.outlookRevoked;
                     for(const [id,handle] of globalThis.outlookHandles || []) {
-                        if(handle.browsed) globalThis.outlookHandles.delete(id);
+                        if(handle.browsed || handle.choice) globalThis.outlookHandles.delete(id);
                     }
                     return true;
                 }"#,

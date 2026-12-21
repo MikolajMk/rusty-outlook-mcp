@@ -1104,3 +1104,282 @@ fn wait_for_late_hydration_before_issuing_single_use_choices() {
         "Hydrated answer"
     );
 }
+
+// The row identifies the thread. Only the initial click creates a verified
+// route transition. The three replies share a display name and have no IDs.
+fn open_unkeyed_search(b: &mut Browser) -> Value {
+    let request = sender_result(b, ReplyLayout::Unkeyed);
+    app(b, INTERACTIVE);
+    app(
+        b,
+        r#"
+        document.documentElement.lang = 'en-US';
+        list.firstChild.addEventListener('click', event => {
+            const row = event.currentTarget;
+            const root = pane.firstChild;
+            history.replaceState(null, '', '/mail/0/search/fixture/id/' + encodeURIComponent(row.dataset.convid));
+            interactive(root);
+            for (const [i, reply] of [...root.children].entries()) {
+                reply.querySelector('[role=document]').insertAdjacentHTML('afterbegin',
+                    '<a href="https://build.example.test/' + i + '">Pipeline</a> ');
+            }
+            root.prepend(root.children[1]);
+        });
+    "#,
+    );
+    let choices = full(b, request).unwrap();
+    assert_eq!(choices["opened"], true);
+    choices
+}
+
+fn full(b: &mut Browser, request: Request) -> Result<Value> {
+    b.reviewed_with_status(request, Disclosure::Full, |_| Ok(()))
+        .map(|t| t.0)
+}
+
+fn by_time(choices: &Value, minute: &str) -> Request {
+    assert_eq!(choices["code"], "message_selection_required");
+    assert_eq!(choices["snapshot_bound"], true);
+    assert!(!choices.to_string().contains("draft"));
+    assert!(!choices.to_string().contains("https://"));
+    let headers = choices["headers"].as_array().unwrap();
+    assert_eq!(headers.len(), 3);
+    let target = headers
+        .iter()
+        .position(|h| h["date_time"] == format!("2026-01-02T11:{minute}:00"))
+        .unwrap();
+    read(choices, target)
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeat_unkeyed_search_read_after_success_issues_fresh_choices_without_clicking() {
+    let mut b = routed::mailbox();
+    let choices = open_unkeyed_search(&mut b);
+    let original = by_time(&choices, "20");
+    let result = full(&mut b, original.clone()).unwrap();
+    assert_eq!(
+        result["message"]["text"],
+        "Pipeline (https://build.example.test/1) Revised draft"
+    );
+    assert_eq!(full(&mut b, original.clone()), Err(Failure::StaleId));
+    let page = full(
+        &mut b,
+        Request::List {
+            limit: 10,
+            query: Some("Jules Fixture".into()),
+        },
+    )
+    .unwrap();
+    let again = full(&mut b, read(&page, 0)).unwrap();
+    assert_eq!(again["opened"], false);
+    assert_ne!(again["headers"][0]["id"], choices["headers"][0]["id"]);
+    assert_eq!(full(&mut b, original), Err(Failure::StaleId));
+    let last = full(&mut b, by_time(&again, "30")).unwrap();
+    assert_eq!(
+        last["message"]["text"],
+        "Pipeline (https://build.example.test/2) Final draft"
+    );
+    app(&mut b, "if(clicks!==1)throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeat_unkeyed_search_read_after_a_stale_choice_requires_new_ids() {
+    let mut b = routed::mailbox();
+    let choices = open_unkeyed_search(&mut b);
+    let old = by_time(&choices, "20");
+    app(
+        &mut b,
+        "pane.querySelector('[role=document]').setAttribute('data-loaded','true')",
+    );
+    assert_eq!(
+        full(&mut b, old.clone()),
+        Err(Failure::SnapshotChanged(SnapshotChange::BodyAttribute))
+    );
+    let request = first(&mut b);
+    let again = full(&mut b, request).unwrap();
+    assert_eq!(again["opened"], false);
+    assert_eq!(full(&mut b, old), Err(Failure::StaleId));
+    let result = full(&mut b, by_time(&again, "20")).unwrap();
+    assert_eq!(
+        result["message"]["text"],
+        "Pipeline (https://build.example.test/1) Revised draft"
+    );
+    app(&mut b, "if(clicks!==1)throw Error('repeated click')");
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeat_verified_search_can_replace_unconsumed_choices_without_resubmitting() {
+    let mut b = routed::mailbox();
+    let choices = open_unkeyed_search(&mut b);
+    app(
+        &mut b,
+        r#"
+        window.submissions=0;
+        document.querySelector('input').onkeydown=()=>submissions++;
+        list.firstChild.replaceWith(list.firstChild.cloneNode(true));
+    "#,
+    );
+    let list = full(
+        &mut b,
+        Request::Search {
+            query: "from:jules@example.invalid".into(),
+            limit: 10,
+        },
+    )
+    .unwrap();
+    assert_eq!(full(&mut b, by_time(&choices, "20")), Err(Failure::StaleId));
+    let refreshed = full(&mut b, read(&list, 0)).unwrap();
+    assert_eq!(refreshed["opened"], false);
+    let result = full(&mut b, by_time(&refreshed, "10")).unwrap();
+    assert_eq!(
+        result["message"]["text"],
+        "Pipeline (https://build.example.test/0) Early draft"
+    );
+    app(
+        &mut b,
+        "if(submissions || clicks!==1)throw Error('repeated UI action')",
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn repeat_unkeyed_folder_read_survives_expired_ids_but_never_extends_thread_lifetime() {
+    let mut b = thread();
+    let req = unkeyed_folder(&mut b, "");
+    let original = b.data(req).unwrap();
+    b.evaluate("function(){for(const h of globalThis.outlookHandles.values())h.created-=121000;globalThis.outlookThread.created-=121000;return true;}",Value::Null).unwrap();
+    assert_eq!(
+        b.data(read(&original, 0)),
+        Err(Failure::SnapshotChanged(SnapshotChange::Expired))
+    );
+    let req = first(&mut b);
+    let renewed = b.data(req).unwrap();
+    assert_eq!(renewed["opened"], false);
+    let id = renewed["headers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|v| v["date"] == "11:20")
+        .unwrap();
+    assert_eq!(
+        b.data(read(&renewed, id)).unwrap()["message"]["text"],
+        "Revised draft"
+    );
+    b.evaluate(
+        "function(){globalThis.outlookThread.created-=780000;return true;}",
+        Value::Null,
+    )
+    .unwrap();
+    let req = first(&mut b);
+    assert_eq!(
+        b.data(req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired
+        ))
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn thread_evidence_does_not_survive_content_link_header_selection_or_scope_changes() {
+    let mut b = thread();
+    for change in [
+        "body.firstChild.data='changed'",
+        "const s=body.firstChild.data;body.firstChild.data='changed';body.firstChild.data=s",
+        "body.querySelector('a').href='https://other.invalid/'",
+        "body.replaceWith(body.cloneNode(true))",
+        "body.classList.add('hidden-content')",
+        "body.setAttribute('data-loaded','true');body.firstChild.data='changed'",
+        "article.querySelector('time').textContent='11:22'",
+        "root.append(article)",
+        "root.replaceWith(root.cloneNode(true))",
+        "root.lastChild.remove();root.lastChild.remove()",
+        "root.lastChild.remove();root.lastChild.remove();row.replaceWith(row.cloneNode(true))",
+        "article.hidden=true",
+        "row.querySelector('.TtcXM').textContent='Different'",
+        "row.setAttribute('aria-selected','false');row.setAttribute('aria-selected','true')",
+        "folders[0].dataset.folderid='different'",
+        "document.querySelector('input').value='changed'",
+    ] {
+        let request = unkeyed_folder(
+            &mut b,
+            r#"root.children[1].lastChild.insertAdjacentHTML('beforeend','<a href="https://build.example.test/">Build</a>');"#,
+        );
+        let choices = b.data(request).unwrap();
+        let fresh = first(&mut b);
+        assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+        app(
+            &mut b,
+            &format!(
+                "{{const root=pane.firstChild,article=root.children[1],body=article.lastChild;{change};}}"
+            ),
+        );
+        // A new list may reflect a changed row or view, but it cannot vouch for a pane.
+        let req = first(&mut b);
+        assert_eq!(b.data(fresh), Err(Failure::StaleId));
+        assert_eq!(
+            b.data(req),
+            Err(Failure::ReadingPaneUnconfirmed(
+                PaneIssue::ConversationRefreshRequired
+            )),
+            "{change}"
+        );
+        assert_eq!(b.evaluate("function(){return !globalThis.outlookThread && !globalThis.outlookGuard && !globalThis.outlookHandles.size}",Value::Null).unwrap(),true);
+        if change.contains("row.replaceWith") {
+            app(&mut b, "list.firstChild.replaceWith(row)");
+        }
+    }
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn previously_selected_pane_and_permission_changes_cannot_mint_new_reply_ids() {
+    let mut b = thread();
+    b.maintain_index(Some(Uuid::new_v4()));
+    let _ = unkeyed_folder(&mut b, "");
+    app(&mut b, "row.click()");
+    let req = first(&mut b);
+    assert_eq!(
+        b.data(req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired
+        ))
+    );
+    let request = unkeyed_folder(&mut b, "");
+    let choices = b.data(request).unwrap();
+    b.maintain_index(Some(Uuid::new_v4()));
+    assert_eq!(b.data(read(&choices, 1)), Err(Failure::StaleId));
+    let req = first(&mut b);
+    assert_eq!(
+        b.data(req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired
+        ))
+    );
+}
+
+#[test]
+#[ignore = "offline Chrome"]
+fn a_route_change_cannot_restore_an_old_conversation_by_returning_to_the_same_url() {
+    let mut b = routed::mailbox();
+    let _ = open_unkeyed_search(&mut b);
+    app(
+        &mut b,
+        r#"{
+        const saved=location.href;
+        history.replaceState(null,'','/mail/0/search/other/id/other');
+        history.replaceState(null,'',saved);
+    }"#,
+    );
+    let req = first(&mut b);
+    assert_eq!(
+        b.data(req),
+        Err(Failure::ReadingPaneUnconfirmed(
+            PaneIssue::ConversationRefreshRequired
+        ))
+    );
+    app(&mut b, "if(clicks!==1)throw Error('unexpected click')");
+}
